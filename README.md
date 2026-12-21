@@ -9,6 +9,8 @@ Order dispatch and live tracking backend (Java 21, only the PostgreSQL JDBC driv
 
 Or: `docker build -t tomato . && docker run --env-file .env -p 8080:8080 tomato`
 
+Deployment: see DEPLOY.md. Security checks: `python3 scripts/security_test.py` (fresh server).
+
 ## Usage
 - Test logins: register via POST /api/auth/register {email, password, role}; restaurants also send lat, lng. Admin: admin@tomato.local with ADMIN_PASSWORD.
 - Order body: {"restaurant_id", "items": [{"name","qty","price"}], "drop": {"lat","lng"}}. Prices come from the client (no menu yet).
@@ -18,9 +20,11 @@ Or: `docker build -t tomato . && docker run --env-file .env -p 8080:8080 tomato`
 - M1 to M6 done. M7: Claude tool calls when ANTHROPIC_API_KEY is set, rule-based fallback otherwise. Ops delays: GET /api/ops/delays.
 - G1: `java -Doffer.ms=200 -Dsilent.ms=1000 -cp out tomato.RaceTest`. G2: `python3 scripts/simulate.py`.
 - Bonus: order batching (same restaurant, drops within 2 km, preferred over the nearest empty rider); rate limits on login and support.
-- Persistence: set DATABASE_URL (jdbc:postgresql://host:5432/db?user=..&password=..). A snapshot is saved every second; a crash can lose the last second. Run with `-cp out:postgresql.jar`.
+- Persistence: set DATABASE_URL (JDBC URL). Orders, offers, payments and users are committed before the response; rider locations every 5 s. Run with `-cp out:postgresql.jar`.
+- GET /api/orders/:id/dispatch shows why each rider was offered the order.
 - Demo logins (set DEMO_PASSWORD): customer@demo.local, restaurant@demo.local, rider@demo.local.
 
 ## AI usage log
 - 21 Dec: Claude generated the first version (src, scripts, docs). Add your own review notes here.
 - 21 Dec: Claude added LLM support, batching, rate limits, race tests, simulator and API docs.
+- 21 Dec: Claude added database tables, silent-rider reassignment, dispatch history, security tests and deploy files.

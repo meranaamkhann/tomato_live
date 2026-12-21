@@ -21,8 +21,9 @@ def drive(r):
 
 for r in a["riders"]: threading.Thread(target=drive, args=(r,), daemon=True).start()
 start = time.time()
+mine = set()
 for i in range(200):
-    t.ready_order(a, i, f"sim{start}-{i}")
-while len(done) < 200 and time.time() - start < 180: time.sleep(1)
+    mine.add(t.ready_order(a, i, f"sim{start}-{i}"))
+while not mine <= done and time.time() - start < 180: time.sleep(1)
 stop.set()
-print(f"delivered {len(done)}/200 in {time.time() - start:.0f}s")
+print(f"delivered {len(mine & done)}/200 in {time.time() - start:.0f}s")

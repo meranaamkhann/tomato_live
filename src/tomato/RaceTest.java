@@ -51,5 +51,8 @@ public final class RaceTest {
         ready(c, "4");
         c.dispatch();
         check(offer(c, "a") == null, "silent riders are offline");
+        c.ping("a", 28.6, 77.2);
+        c.dispatch();
+        check(c.get(first, "cus", "customer").get("rider_id") == null, "order of a silent rider is taken back");
     }
 }

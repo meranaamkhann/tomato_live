@@ -11,44 +11,41 @@ final class Core {
     static final long OFFER_MS = Long.getLong("offer.ms", 30_000), SILENT_MS = Long.getLong("silent.ms", 60_000);
     static final double BATCH_KM = 2, RADIUS_KM = 5, CELL = 0.01, KMPH = 20;
 
-    static final class Rider implements java.io.Serializable { String id, cell; int capacity, load; double lat, lng; long lastPing; }
-    static final class Restaurant implements java.io.Serializable { String id; double lat, lng; }
-    static final class Offer implements java.io.Serializable { String id, orderId, riderId, status = "pending"; long expiresAt; }
-    static final class Order implements java.io.Serializable {
+    static final class Rider { String id, cell; int capacity, load; double lat, lng; long lastPing; }
+    static final class Restaurant { String id; double lat, lng; }
+    static final class Offer { String id, orderId, riderId, status = "pending"; long expiresAt; }
+    static final class Order {
         String id, customerId, restaurantId, riderId, status = "PLACED";
         double total, lat, lng; boolean paid; long createdAt = now(), changedAt = now();
-        Offer offer; Set<String> tried = new HashSet<>();
+        Offer offer; Set<String> tried = new HashSet<>(); List<String> log = new ArrayList<>();
     }
 
     final Map<String, Rider> riders = new HashMap<>();
     final Map<String, Restaurant> restaurants = new ConcurrentHashMap<>();
-    private final Map<String, Order> orders = new LinkedHashMap<>();
-    private final Map<String, Offer> offers = new HashMap<>();
-    private final Map<String, Set<Rider>> grid = new HashMap<>();
-    private final Map<String, String[]> idempotency = new HashMap<>();
-    private final Set<String> events = new HashSet<>();
+    final Map<String, Order> orders = new LinkedHashMap<>();
+    final Map<String, Offer> offers = new HashMap<>();
+    final Map<String, Set<Rider>> grid = new HashMap<>();
+    final Map<String, String[]> idempotency = new HashMap<>();
+    final Set<String> events = new HashSet<>();
     private final Map<String, List<BlockingQueue<String>>> subscribers = new HashMap<>();
 
-    private final Map<String, List<Order>> active = new HashMap<>();   // riderId -> orders being carried
+    final Map<String, List<Order>> active = new HashMap<>();   // riderId -> orders being carried
 
-    /** Everything that must survive a restart, written as one object graph so shared references stay shared. */
-    synchronized byte[] save(Object users) throws java.io.IOException {
-        var bytes = new java.io.ByteArrayOutputStream();
-        try (var out = new java.io.ObjectOutputStream(bytes)) {
-            for (Object part : new Object[] {riders, restaurants, orders, offers, grid, idempotency, events, active, users})
-                out.writeObject(part);
-        }
-        return bytes.toByteArray();
-    }
-    @SuppressWarnings("unchecked")
-    synchronized void load(byte[] data, Map<String, String[]> users) throws Exception {
-        try (var in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(data))) {
-            for (Map<?, ?> target : List.of(riders, restaurants, orders, offers, grid, idempotency))
-                ((Map<Object, Object>) target).putAll((Map<Object, Object>) in.readObject());
-            events.addAll((Set<String>) in.readObject());
-            active.putAll((Map<String, List<Order>>) in.readObject());
-            users.putAll((Map<String, String[]>) in.readObject());
-        }
+    record Idem(String key, String bodyHash, String orderId) {}
+    record Event(String id) {}
+    Store store;                                          // null = memory only
+    private final Set<Object> dirty = new LinkedHashSet<>();   // changed rows, in the order they changed
+    private final Set<Rider> moved = new HashSet<>();
+    private void touch(Object row) { if (store != null) dirty.add(row); }
+    /** Commits changed rows before the request is answered. */
+    private void flush() { if (store != null && !dirty.isEmpty()) { store.write(dirty); dirty.clear(); } }
+    /** Locations arrive every 5 s from every rider, so they are written in batches, not per ping. */
+    synchronized void flushLocations() { moved.forEach(this::touch); moved.clear(); flush(); }
+    private static void note(Order o, String what) { if (o.log.size() < 50) o.log.add(java.time.Instant.now() + " " + what); }
+    synchronized List<String> history(String orderId, String user, String role) {
+        Order o = order(orderId);
+        authorize(o, user, role);
+        return List.copyOf(o.log);
     }
 
     static long now() { return System.currentTimeMillis(); }
@@ -58,10 +55,10 @@ final class Core {
     static boolean closed(Order o) { return o.status.equals("DELIVERED") || o.status.equals("CANCELLED"); }
 
     synchronized void addRider(String id, int capacity) {
-        var r = new Rider(); r.id = id; r.capacity = capacity; riders.put(id, r);
+        var r = new Rider(); r.id = id; r.capacity = capacity; riders.put(id, r); touch(r); flush();
     }
-    void addRestaurant(String id, double lat, double lng) {
-        var r = new Restaurant(); r.id = id; r.lat = lat; r.lng = lng; restaurants.put(id, r);
+    synchronized void addRestaurant(String id, double lat, double lng) {
+        var r = new Restaurant(); r.id = id; r.lat = lat; r.lng = lng; restaurants.put(id, r); touch(r); flush();
     }
 
     Order order(String id) {
@@ -94,6 +91,7 @@ final class Core {
         o.total = total; o.lat = lat; o.lng = lng;
         orders.put(o.id, o);
         idempotency.put(scoped, new String[] {bodyHash, o.id});
+        touch(o); touch(new Idem(scoped, bodyHash, o.id)); note(o, "placed"); flush();
         return view(o);
     }
 
@@ -121,6 +119,7 @@ final class Core {
         if (to.equals("CANCELLED")) release(o, "cancelled");
         if (to.equals("DELIVERED")) riders.get(o.riderId).load--;
         if (closed(o) && o.riderId != null) active.get(o.riderId).remove(o);
+        touch(o); note(o, from + " -> " + to); flush();
         publish(o);
         return view(o);
     }
@@ -132,6 +131,7 @@ final class Core {
         if (o.status.equals("CANCELLED")) throw conflict("order_cancelled", "Order is cancelled");
         events.add(eventId);
         o.paid = true;
+        touch(new Event(eventId)); touch(o); note(o, "payment succeeded"); flush();
         publish(o);
         return view(o);
     }
@@ -146,6 +146,7 @@ final class Core {
             r.cell = next;
         }
         r.lat = lat; r.lng = lng; r.lastPing = now();
+        if (store != null) moved.add(r);
         active.getOrDefault(riderId, List.of()).forEach(this::publish);
     }
 
@@ -187,7 +188,16 @@ final class Core {
     /** One dispatch pass; called only by the background worker. */
     synchronized void dispatch() {
         for (Order o : orders.values()) {
-            if (!o.status.equals("READY") || o.riderId != null) continue;
+            if (!o.status.equals("READY")) continue;
+            if (o.riderId != null) {
+                Rider holder = riders.get(o.riderId);
+                if (now() - holder.lastPing <= SILENT_MS) continue;
+                for (Offer f : offers.values())            // accepted, then went silent before pickup
+                    if (f.orderId.equals(o.id) && f.status.equals("accepted")) { f.status = "lost"; touch(f); }
+                holder.load--; active.get(holder.id).remove(o); o.riderId = null;
+                touch(o); note(o, "rider " + holder.id + " went offline, reassigning");
+                publish(o);
+            }
             if (o.offer != null) {
                 if (now() < o.offer.expiresAt) continue;
                 release(o, "expired");
@@ -199,11 +209,16 @@ final class Core {
             r.load++;                                       // capacity is reserved when the offer is made
             offers.put(f.id, f);
             o.offer = f; o.tried.add(r.id);
+            touch(f);
+            Restaurant at = restaurants.get(o.restaurantId);
+            note(o, String.format("offered to %s, %.2f km away%s", r.id, km(at.lat, at.lng, r.lat, r.lng),
+                    partner(r.id, o) != null ? ", batched" : ""));
         }
+        flush();
     }
 
     private void release(Order o, String why) {
-        if (o.offer != null) { o.offer.status = why; riders.get(o.offer.riderId).load--; o.offer = null; }
+        if (o.offer != null) { o.offer.status = why; touch(o.offer); note(o, "offer " + why); riders.get(o.offer.riderId).load--; o.offer = null; }
         else if (o.riderId != null) riders.get(o.riderId).load--;
     }
 
@@ -215,6 +230,7 @@ final class Core {
         if (!f.status.equals("pending") || now() >= f.expiresAt) throw conflict("offer_expired", "Offer is no longer available");
         f.status = "accepted"; o.riderId = riderId; o.offer = null; o.changedAt = now();
         active.computeIfAbsent(riderId, k -> new ArrayList<>()).add(o);
+        touch(f); touch(o); note(o, "accepted by " + riderId); flush();
         publish(o);
         return view(o);
     }

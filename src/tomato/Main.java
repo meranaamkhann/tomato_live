@@ -95,6 +95,7 @@ public final class Main {
         new SecureRandom().nextBytes(salt);
         String[] row = {id, role, Base64.getEncoder().encodeToString(salt), Auth.hashPassword(password, salt)};
         if (users.putIfAbsent(email, row) != null) throw Core.conflict("email_taken", "Email already registered");
+        if (core.store != null) core.store.user(email, row);
     }
 
     static void route(HttpExchange x) throws Exception {
@@ -129,6 +130,10 @@ public final class Main {
             case "POST /api/orders/:id/status" -> {
                 var u = user(x);
                 send(x, 200, core.transition(p[2], text(object(raw), "status"), u[0], u[1]));
+            }
+            case "GET /api/orders/:id/dispatch" -> {
+                var u = user(x, "restaurant");
+                send(x, 200, Map.of("events", core.history(p[2], u[0], u[1])));
             }
             case "GET /api/orders/:id/track" -> track(x, p[2]);
             case "POST /api/riders/:id/location" -> {
@@ -172,6 +177,7 @@ public final class Main {
         var items = (List<?>) b.get("items");
         if (items == null || items.isEmpty()) total = num(b, "total", 0.01, 1e6);
         else for (Object i : items) total += num((Map<?, ?>) i, "price", 0, 1e5) * num((Map<?, ?>) i, "qty", 1, 100);
+        if (total < 0.01) throw new ApiException(400, "validation_error", "total must be above 0");
         var drop = (Map<?, ?>) b.get("drop");
         var at = core.restaurants.get(restaurantId);
         double lat = drop != null ? num(drop, "lat", -90, 90) : at == null ? 0 : at.lat;
@@ -245,7 +251,7 @@ public final class Main {
             {"get", "/api/riders/{id}/offers", "", "y"}, {"post", "/api/riders/{id}/offers/{offerId}/accept", "", "y"},
             {"post", "/api/payments/webhook", "{\"id\":\"evt_1\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"ord_x\",\"amount\":90}}", ""},
             {"post", "/api/support/ask", "{\"order_id\":\"ord_x\",\"question\":\"Where is my order?\"}", "y"},
-            {"get", "/api/ops/delays", "", "y"},
+            {"get", "/api/ops/delays", "", "y"}, {"get", "/api/orders/{id}/dispatch", "", "y"},
             {"post", "/api/eval/actors", "{\"riders\":1,\"restaurants\":1,\"customers\":1,\"near\":{\"lat\":28.61,\"lng\":77.2},\"rider_capacity\":2}", ""}};
         for (String[] r : routes) {
             var op = new LinkedHashMap<String, Object>();
