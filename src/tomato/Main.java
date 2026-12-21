@@ -1,0 +1,236 @@
+package tomato;
+
+import com.sun.net.httpserver.*;
+import java.io.*;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+public final class Main {
+    static final Core core = new Core();
+    static final Map<String, String[]> users = new ConcurrentHashMap<>();   // email -> {id, role, salt, hash}
+    static final String WEBHOOK = env("WEBHOOK_SECRET", null);
+    static final boolean EVAL = env("EVAL_ENABLED", "false").equals("true");
+    static final Auth auth = new Auth(env("JWT_SECRET", null));
+
+    static String env(String name, String fallback) {
+        String v = System.getenv(name);
+        if (v != null && !v.isBlank()) return v;
+        if (fallback == null) throw new IllegalStateException("Set environment variable " + name);
+        return fallback;
+    }
+
+    public static void main(String[] args) throws IOException {
+        String admin = System.getenv("ADMIN_PASSWORD");
+        if (admin != null && !admin.isBlank()) createUser("admin@tomato.local", admin, "admin", "adm_1");
+        var worker = Executors.newSingleThreadScheduledExecutor();
+        worker.scheduleWithFixedDelay(() -> {
+            try { core.dispatch(); } catch (Exception e) { e.printStackTrace(); }
+        }, 0, 300, TimeUnit.MILLISECONDS);
+        var server = HttpServer.create(new InetSocketAddress(Integer.parseInt(env("PORT", "8080"))), 1024);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/", Main::handle);
+        server.start();
+        System.out.println("Listening on " + server.getAddress().getPort());
+    }
+
+    static void handle(HttpExchange x) throws IOException {
+        try {
+            route(x);
+        } catch (ApiException e) {
+            error(x, e.status, e.code, e.getMessage());
+        } catch (IllegalArgumentException | ClassCastException | NullPointerException | IndexOutOfBoundsException e) {
+            error(x, 400, "validation_error", "Invalid request");
+        } catch (Exception e) {
+            e.printStackTrace();
+            error(x, 500, "internal_error", "Something went wrong");
+        }
+    }
+
+    static void error(HttpExchange x, int status, String code, String message) throws IOException {
+        send(x, status, Map.of("error", Map.of("code", code, "message", message)));
+    }
+    static void send(HttpExchange x, int status, Object body) throws IOException {
+        byte[] out = Json.write(body).getBytes(StandardCharsets.UTF_8);
+        x.getResponseHeaders().set("Content-Type", "application/json");
+        x.sendResponseHeaders(status, out.length);
+        try (var os = x.getResponseBody()) { os.write(out); }
+    }
+
+    static String text(Map<?, ?> m, String key) {
+        if (m.get(key) instanceof String s && !s.isBlank() && s.length() <= 200) return s;
+        throw new ApiException(400, "validation_error", key + " is required");
+    }
+    static double num(Map<?, ?> m, String key, double min, double max) {
+        if (m.get(key) instanceof Number n && n.doubleValue() >= min && n.doubleValue() <= max) return n.doubleValue();
+        throw new ApiException(400, "validation_error", key + " must be a number from " + min + " to " + max);
+    }
+    static Map<?, ?> object(String raw) { return (Map<?, ?>) Json.parse(raw.isBlank() ? "{}" : raw); }
+
+    static String[] user(HttpExchange x, String... roles) {
+        String h = x.getRequestHeaders().getFirst("Authorization");
+        if (h == null || !h.startsWith("Bearer ")) throw new ApiException(401, "unauthorized", "Bearer token required");
+        String[] u = auth.verify(h.substring(7));
+        if (roles.length > 0 && !u[1].equals("admin") && !Arrays.asList(roles).contains(u[1])) throw Core.forbidden();
+        return u;
+    }
+    static void self(HttpExchange x, String riderId) {
+        var u = user(x, "rider");
+        if (!u[1].equals("admin") && !u[0].equals(riderId)) throw Core.forbidden();
+    }
+
+    static void createUser(String email, String password, String role, String id) {
+        byte[] salt = new byte[16];
+        new SecureRandom().nextBytes(salt);
+        String[] row = {id, role, Base64.getEncoder().encodeToString(salt), Auth.hashPassword(password, salt)};
+        if (users.putIfAbsent(email, row) != null) throw Core.conflict("email_taken", "Email already registered");
+    }
+
+    static void route(HttpExchange x) throws Exception {
+        String method = x.getRequestMethod(), path = x.getRequestURI().getPath();
+        String[] p = path.substring(1).split("/");
+        byte[] bytes = x.getRequestBody().readNBytes(65_537);
+        if (bytes.length > 65_536) throw new ApiException(413, "too_large", "Body too large");
+        String raw = new String(bytes, StandardCharsets.UTF_8);
+        String r = method + " " + path.replaceAll("/(ord|rid|off)_[0-9a-f]+", "/:id");
+
+        switch (r) {
+            case "GET /health" -> send(x, 200, Map.of("ok", true));
+            case "GET /docs" -> docs(x);
+            case "POST /api/auth/register" -> register(x, object(raw));
+            case "POST /api/auth/login" -> {
+                var b = object(raw);
+                String[] row = users.get(text(b, "email"));
+                String password = text(b, "password");
+                if (row == null || !MessageDigest.isEqual(row[3].getBytes(),
+                        Auth.hashPassword(password, Base64.getDecoder().decode(row[2])).getBytes()))
+                    throw new ApiException(401, "unauthorized", "Wrong email or password");
+                send(x, 200, Map.of("id", row[0], "token", auth.token(row[0], row[1])));
+            }
+            case "POST /api/eval/actors" -> actors(x, object(raw));
+            case "POST /api/orders" -> createOrder(x, raw);
+            case "GET /api/orders/:id" -> {
+                var u = user(x);
+                send(x, 200, core.get(p[2], u[0], u[1]));
+            }
+            case "POST /api/orders/:id/status" -> {
+                var u = user(x);
+                send(x, 200, core.transition(p[2], text(object(raw), "status"), u[0], u[1]));
+            }
+            case "GET /api/orders/:id/track" -> track(x, p[2]);
+            case "POST /api/riders/:id/location" -> {
+                self(x, p[2]);
+                var b = object(raw);
+                core.ping(p[2], num(b, "lat", -90, 90), num(b, "lng", -180, 180));
+                send(x, 200, Map.of("ok", true));
+            }
+            case "GET /api/riders/:id/offers" -> { self(x, p[2]); send(x, 200, Map.of("offers", core.pendingOffers(p[2]))); }
+            case "POST /api/riders/:id/offers/:id/accept" -> { self(x, p[2]); send(x, 200, core.accept(p[2], p[4])); }
+            case "POST /api/payments/webhook" -> webhook(x, raw);
+            case "POST /api/support/ask" -> {
+                var u = user(x, "customer");
+                send(x, 200, Support.ask(core, text(object(raw), "order_id"), u[0], u[1]));
+            }
+            default -> throw new ApiException(404, "not_found", "No such route");
+        }
+    }
+
+    static void register(HttpExchange x, Map<?, ?> b) throws IOException {
+        String role = text(b, "role"), password = text(b, "password");
+        if (!Set.of("customer", "restaurant", "rider").contains(role) || password.length() < 8)
+            throw new ApiException(400, "validation_error", "Bad role, or password under 8 characters");
+        boolean shop = role.equals("restaurant");
+        double lat = shop ? num(b, "lat", -90, 90) : 0, lng = shop ? num(b, "lng", -180, 180) : 0;
+        String id = Core.id(role.equals("rider") ? "rid" : shop ? "res" : "cus");
+        createUser(text(b, "email"), password, role, id);
+        if (role.equals("rider")) core.addRider(id, 2);
+        if (shop) core.addRestaurant(id, lat, lng);
+        send(x, 201, Map.of("id", id, "token", auth.token(id, role)));
+    }
+
+    static void createOrder(HttpExchange x, String raw) throws IOException {
+        var u = user(x, "customer");
+        String key = x.getRequestHeaders().getFirst("Idempotency-Key");
+        if (key == null || key.isBlank()) throw new ApiException(400, "validation_error", "Idempotency-Key header required");
+        var b = object(raw);
+        String restaurantId = text(b, "restaurant_id");
+        double total = 0;
+        var items = (List<?>) b.get("items");
+        if (items == null || items.isEmpty()) total = num(b, "total", 0.01, 1e6);
+        else for (Object i : items) total += num((Map<?, ?>) i, "price", 0, 1e5) * num((Map<?, ?>) i, "qty", 1, 100);
+        var drop = (Map<?, ?>) b.get("drop");
+        var at = core.restaurants.get(restaurantId);
+        double lat = drop != null ? num(drop, "lat", -90, 90) : at == null ? 0 : at.lat;
+        double lng = drop != null ? num(drop, "lng", -180, 180) : at == null ? 0 : at.lng;
+        send(x, 201, core.create(u[0], key, Base64.getEncoder().encodeToString(Auth.hmac("body", raw)),
+                restaurantId, Math.round(total * 100) / 100.0, lat, lng));
+    }
+
+    static void actors(HttpExchange x, Map<?, ?> b) throws IOException {
+        if (!EVAL) throw new ApiException(404, "not_found", "No such route");
+        var near = (Map<?, ?>) b.get("near");
+        double lat = num(near, "lat", -90, 90), lng = num(near, "lng", -180, 180);
+        int cap = b.containsKey("rider_capacity") ? (int) num(b, "rider_capacity", 1, 10) : 2;
+        var out = new LinkedHashMap<String, Object>();
+        for (String role : new String[] {"rider", "restaurant", "customer"}) {
+            var list = new ArrayList<>();
+            for (int i = (int) num(b, role + "s", 0, 1000); i > 0; i--) {
+                String id = Core.id(role.equals("rider") ? "rid" : role.equals("restaurant") ? "res" : "cus");
+                var m = new LinkedHashMap<String, Object>(Map.of("id", id, "token", auth.token(id, role)));
+                if (role.equals("rider")) { core.addRider(id, cap); m.put("capacity", cap); }
+                if (role.equals("restaurant")) core.addRestaurant(id, lat, lng);
+                list.add(m);
+            }
+            out.put(role + "s", list);
+        }
+        send(x, 201, out);
+    }
+
+    static void webhook(HttpExchange x, String raw) throws IOException {
+        var bad = new ApiException(401, "bad_signature", "Invalid or stale signature");
+        var match = java.util.regex.Pattern.compile("t=(\\d{1,12}),v1=([0-9a-f]{64})")
+                .matcher(String.valueOf(x.getRequestHeaders().getFirst("X-Signature")));
+        if (!match.matches() || Math.abs(System.currentTimeMillis() / 1000 - Long.parseLong(match.group(1))) > 300) throw bad;
+        byte[] expected = Auth.hmac(WEBHOOK, match.group(1) + "." + raw);
+        if (!MessageDigest.isEqual(expected, HexFormat.of().parseHex(match.group(2)))) throw bad;
+        var b = object(raw);
+        if (!"payment.succeeded".equals(b.get("type"))) throw new ApiException(400, "validation_error", "Unsupported event type");
+        var d = (Map<?, ?>) b.get("data");
+        send(x, 200, core.pay(text(b, "id"), text(d, "order_id"), num(d, "amount", 0, 1e9)));
+    }
+
+    static void track(HttpExchange x, String orderId) throws Exception {
+        var u = user(x);
+        var queue = core.subscribe(orderId, u[0], u[1]);
+        try {
+            x.getResponseHeaders().set("Content-Type", "text/event-stream");
+            x.getResponseHeaders().set("Cache-Control", "no-cache");
+            x.sendResponseHeaders(200, 0);
+            var os = x.getResponseBody();
+            while (true) {
+                String data = queue.poll(15, TimeUnit.SECONDS);
+                os.write((data == null ? ": ping\n\n" : "event: update\ndata: " + data + "\n\n").getBytes(StandardCharsets.UTF_8));
+                os.flush();
+            }
+        } catch (IOException disconnected) {
+            x.close();
+        } finally {
+            core.unsubscribe(orderId, queue);
+        }
+    }
+
+    static void docs(HttpExchange x) throws IOException {
+        var paths = new LinkedHashMap<String, Map<String, Object>>();
+        for (String route : ("post /api/auth/register,post /api/auth/login,post /api/orders,get /api/orders/{id},"
+                + "post /api/orders/{id}/status,get /api/orders/{id}/track,post /api/riders/{id}/location,"
+                + "get /api/riders/{id}/offers,post /api/riders/{id}/offers/{offerId}/accept,"
+                + "post /api/payments/webhook,post /api/support/ask,post /api/eval/actors").split(",")) {
+            String[] a = route.split(" ");
+            paths.computeIfAbsent(a[1], k -> new LinkedHashMap<>())
+                    .put(a[0], Map.of("summary", route, "responses", Map.of("200", Map.of("description", "OK"))));
+        }
+        send(x, 200, Map.of("openapi", "3.0.3", "info", Map.of("title", "Tomato Live", "version", "0.1"), "paths", paths));
+    }
+}

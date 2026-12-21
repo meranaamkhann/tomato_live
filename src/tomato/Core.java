@@ -1,0 +1,235 @@
+package tomato;
+
+import java.util.*;
+import java.util.concurrent.*;
+
+/**
+ * All domain state. Methods are synchronized, so each check and write is atomic:
+ * that is what prevents double assignment. This holds for ONE running instance only.
+ */
+final class Core {
+    static final long OFFER_MS = 30_000, SILENT_MS = 60_000;
+    static final double RADIUS_KM = 5, CELL = 0.01, KMPH = 20;
+
+    static final class Rider { String id, cell; int capacity, load; double lat, lng; long lastPing; }
+    static final class Restaurant { String id; double lat, lng; }
+    static final class Offer { String id, orderId, riderId, status = "pending"; long expiresAt; }
+    static final class Order {
+        String id, customerId, restaurantId, riderId, status = "PLACED";
+        double total, lat, lng; boolean paid; long createdAt = now(), changedAt = now();
+        Offer offer; Set<String> tried = new HashSet<>();
+    }
+
+    final Map<String, Rider> riders = new HashMap<>();
+    final Map<String, Restaurant> restaurants = new ConcurrentHashMap<>();
+    private final Map<String, Order> orders = new LinkedHashMap<>();
+    private final Map<String, Offer> offers = new HashMap<>();
+    private final Map<String, Set<Rider>> grid = new HashMap<>();
+    private final Map<String, String[]> idempotency = new HashMap<>();
+    private final Set<String> events = new HashSet<>();
+    private final Map<String, List<BlockingQueue<String>>> subscribers = new HashMap<>();
+
+    static long now() { return System.currentTimeMillis(); }
+    static String id(String prefix) { return prefix + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16); }
+    static ApiException conflict(String code, String msg) { return new ApiException(409, code, msg); }
+    static ApiException forbidden() { return new ApiException(403, "forbidden", "Not allowed for this user"); }
+    static boolean closed(Order o) { return o.status.equals("DELIVERED") || o.status.equals("CANCELLED"); }
+
+    synchronized void addRider(String id, int capacity) {
+        var r = new Rider(); r.id = id; r.capacity = capacity; riders.put(id, r);
+    }
+    void addRestaurant(String id, double lat, double lng) {
+        var r = new Restaurant(); r.id = id; r.lat = lat; r.lng = lng; restaurants.put(id, r);
+    }
+
+    Order order(String id) {
+        Order o = orders.get(id);
+        if (o == null) throw new ApiException(404, "not_found", "Order not found");
+        return o;
+    }
+    void authorize(Order o, String user, String role) {
+        boolean ok = switch (role) {
+            case "admin" -> true;
+            case "customer" -> o.customerId.equals(user);
+            case "restaurant" -> o.restaurantId.equals(user);
+            case "rider" -> user.equals(o.riderId);
+            default -> false;
+        };
+        if (!ok) throw forbidden();
+    }
+
+    synchronized Map<String, Object> create(String customer, String key, String bodyHash,
+                                            String restaurant, double total, double lat, double lng) {
+        String scoped = customer + ":" + key;
+        String[] seen = idempotency.get(scoped);
+        if (seen != null) {
+            if (!seen[0].equals(bodyHash)) throw new ApiException(422, "idempotency_mismatch", "Key reused with a different body");
+            return view(order(seen[1]));
+        }
+        if (!restaurants.containsKey(restaurant)) throw new ApiException(400, "validation_error", "Unknown restaurant_id");
+        var o = new Order();
+        o.id = id("ord"); o.customerId = customer; o.restaurantId = restaurant;
+        o.total = total; o.lat = lat; o.lng = lng;
+        orders.put(o.id, o);
+        idempotency.put(scoped, new String[] {bodyHash, o.id});
+        return view(o);
+    }
+
+    synchronized Map<String, Object> transition(String orderId, String to, String user, String role) {
+        Order o = order(orderId);
+        authorize(o, user, role);
+        String from = o.status;
+        boolean legal = switch (to) {
+            case "ACCEPTED" -> from.equals("PLACED");
+            case "READY" -> from.equals("ACCEPTED");
+            case "PICKED_UP" -> from.equals("READY") && o.riderId != null;
+            case "DELIVERED" -> from.equals("PICKED_UP");
+            case "CANCELLED" -> from.equals("PLACED") || from.equals("ACCEPTED") || from.equals("READY");
+            default -> false;
+        };
+        if (!legal) throw conflict("illegal_transition", from + " -> " + to + " is not allowed");
+        boolean allowed = role.equals("admin") || switch (to) {
+            case "ACCEPTED", "READY" -> role.equals("restaurant");
+            case "PICKED_UP", "DELIVERED" -> role.equals("rider");
+            default -> role.equals("restaurant") || (role.equals("customer") && from.equals("PLACED"));
+        };
+        if (!allowed) throw forbidden();
+        if (to.equals("ACCEPTED") && !o.paid) throw conflict("payment_required", "Payment has not succeeded");
+        o.status = to; o.changedAt = now();
+        if (to.equals("CANCELLED")) release(o, "cancelled");
+        if (to.equals("DELIVERED")) riders.get(o.riderId).load--;
+        publish(o);
+        return view(o);
+    }
+
+    synchronized Map<String, Object> pay(String eventId, String orderId, double amount) {
+        if (events.contains(eventId)) throw conflict("replayed_event", "Event already processed");
+        Order o = order(orderId);
+        if (Math.abs(o.total - amount) > 0.001) throw new ApiException(400, "amount_mismatch", "Amount differs from order total");
+        if (o.status.equals("CANCELLED")) throw conflict("order_cancelled", "Order is cancelled");
+        events.add(eventId);
+        o.paid = true;
+        publish(o);
+        return view(o);
+    }
+
+    synchronized void ping(String riderId, double lat, double lng) {
+        Rider r = riders.get(riderId);
+        if (r == null) throw new ApiException(404, "not_found", "Rider not found");
+        String next = (int) Math.floor(lat / CELL) + ":" + (int) Math.floor(lng / CELL);
+        if (!next.equals(r.cell)) {
+            if (r.cell != null) grid.get(r.cell).remove(r);
+            grid.computeIfAbsent(next, k -> new HashSet<>()).add(r);
+            r.cell = next;
+        }
+        r.lat = lat; r.lng = lng; r.lastPing = now();
+        for (Order o : orders.values())
+            if (riderId.equals(o.riderId) && !closed(o)) publish(o);
+    }
+
+    static double km(double lat1, double lng1, double lat2, double lng2) {
+        double x = Math.toRadians(lng2 - lng1) * Math.cos(Math.toRadians((lat1 + lat2) / 2)), y = Math.toRadians(lat2 - lat1);
+        return Math.sqrt(x * x + y * y) * 6371;
+    }
+
+    /** Nearest online rider with spare capacity, reading only grid cells inside the radius. */
+    private Rider nearest(Restaurant at, Set<String> skip) {
+        int latSpan = (int) Math.ceil(RADIUS_KM / 111 / CELL);
+        int lngSpan = (int) Math.ceil(RADIUS_KM / (111 * Math.max(0.2, Math.cos(Math.toRadians(at.lat)))) / CELL);
+        int y = (int) Math.floor(at.lat / CELL), x = (int) Math.floor(at.lng / CELL);
+        Rider best = null; double bestKm = RADIUS_KM;
+        for (int dy = -latSpan; dy <= latSpan; dy++)
+            for (int dx = -lngSpan; dx <= lngSpan; dx++)
+                for (Rider r : grid.getOrDefault((y + dy) + ":" + (x + dx), Set.of())) {
+                    if (r.load >= r.capacity || now() - r.lastPing > SILENT_MS || skip.contains(r.id)) continue;
+                    double d = km(at.lat, at.lng, r.lat, r.lng);
+                    if (d <= bestKm) { best = r; bestKm = d; }
+                }
+        return best;
+    }
+
+    /** One dispatch pass; called only by the background worker. */
+    synchronized void dispatch() {
+        for (Order o : orders.values()) {
+            if (!o.status.equals("READY") || o.riderId != null) continue;
+            if (o.offer != null) {
+                if (now() < o.offer.expiresAt) continue;
+                release(o, "expired");
+            }
+            Rider r = nearest(restaurants.get(o.restaurantId), o.tried);
+            if (r == null) { o.tried.clear(); continue; }   // start a new round on the next pass
+            var f = new Offer();
+            f.id = id("off"); f.orderId = o.id; f.riderId = r.id; f.expiresAt = now() + OFFER_MS;
+            r.load++;                                       // capacity is reserved when the offer is made
+            offers.put(f.id, f);
+            o.offer = f; o.tried.add(r.id);
+        }
+    }
+
+    private void release(Order o, String why) {
+        if (o.offer != null) { o.offer.status = why; riders.get(o.offer.riderId).load--; o.offer = null; }
+        else if (o.riderId != null) riders.get(o.riderId).load--;
+    }
+
+    synchronized Map<String, Object> accept(String riderId, String offerId) {
+        Offer f = offers.get(offerId);
+        if (f == null || !f.riderId.equals(riderId)) throw new ApiException(404, "not_found", "Offer not found");
+        Order o = order(f.orderId);
+        if (f.status.equals("accepted")) return view(o);    // safe retry
+        if (!f.status.equals("pending") || now() >= f.expiresAt) throw conflict("offer_expired", "Offer is no longer available");
+        f.status = "accepted"; o.riderId = riderId; o.offer = null; o.changedAt = now();
+        publish(o);
+        return view(o);
+    }
+
+    synchronized List<Object> pendingOffers(String riderId) {
+        var out = new ArrayList<>();
+        for (Offer f : offers.values())
+            if (f.riderId.equals(riderId) && f.status.equals("pending") && now() < f.expiresAt)
+                out.add(Map.of("offer_id", f.id, "order_id", f.orderId));
+        return out;
+    }
+
+    synchronized Map<String, Object> get(String orderId, String user, String role) {
+        Order o = order(orderId);
+        authorize(o, user, role);
+        return view(o);
+    }
+
+    Map<String, Object> view(Order o) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", o.id); m.put("status", o.status); m.put("total", o.total); m.put("paid", o.paid);
+        m.put("customer_id", o.customerId); m.put("restaurant_id", o.restaurantId); m.put("rider_id", o.riderId);
+        Rider r = o.riderId == null || closed(o) ? null : riders.get(o.riderId);
+        boolean seen = r != null && r.lastPing > 0;
+        Long eta = null;
+        if (seen) {
+            Restaurant s = restaurants.get(o.restaurantId);
+            double d = o.status.equals("PICKED_UP") ? km(r.lat, r.lng, o.lat, o.lng)
+                    : km(r.lat, r.lng, s.lat, s.lng) + km(s.lat, s.lng, o.lat, o.lng);
+            eta = Math.round(d / KMPH * 3600);
+        }
+        m.put("eta_seconds", eta);
+        m.put("rider_location", seen ? Map.of("lat", r.lat, "lng", r.lng) : null);
+        return m;
+    }
+
+    synchronized BlockingQueue<String> subscribe(String orderId, String user, String role) {
+        Order o = order(orderId);
+        authorize(o, user, role);
+        var q = new LinkedBlockingQueue<String>(100);
+        subscribers.computeIfAbsent(orderId, k -> new ArrayList<>()).add(q);
+        q.offer(Json.write(view(o)));
+        return q;
+    }
+    synchronized void unsubscribe(String orderId, BlockingQueue<String> q) {
+        var list = subscribers.get(orderId);
+        if (list != null) list.remove(q);
+    }
+    private void publish(Order o) {
+        var list = subscribers.get(o.id);
+        if (list == null || list.isEmpty()) return;
+        String data = Json.write(view(o));
+        list.forEach(q -> q.offer(data));   // never blocks; a slow client just misses updates
+    }
+}
