@@ -1,23 +1,7 @@
-"""End-to-end test. Run against a fresh server with EVAL_ENABLED=true."""
-import json, time, hmac, hashlib, urllib.request, urllib.error
+"""End-to-end test against a fresh server with EVAL_ENABLED=true."""
+import json, urllib.request
 from concurrent.futures import ThreadPoolExecutor
-BASE, SECRET = "http://localhost:8080", "whsec_aiopen_r2_test"
-
-def call(method, path, body=None, token=None, headers={}):
-    h = dict(headers)
-    if token: h["Authorization"] = "Bearer " + token
-    data = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else None
-    try:
-        with urllib.request.urlopen(urllib.request.Request(BASE + path, data, h, method=method)) as r:
-            return r.status, json.load(r)
-    except urllib.error.HTTPError as e:
-        return e.code, json.load(e)
-
-def pay(order, eid):
-    raw = json.dumps({"id": eid, "type": "payment.succeeded", "data": {"order_id": order["id"], "amount": order["total"]}}).encode()
-    t = str(int(time.time()))
-    sig = hmac.new(SECRET.encode(), t.encode() + b"." + raw, hashlib.sha256).hexdigest()
-    return call("POST", "/api/payments/webhook", raw, headers={"X-Signature": f"t={t},v1={sig}"})
+from test_lib import *
 
 _, a = call("POST", "/api/eval/actors", {"riders": 100, "restaurants": 5, "customers": 20, "near": {"lat": 28.6, "lng": 77.2}, "rider_capacity": 2})
 for i, r in enumerate(a["riders"]):

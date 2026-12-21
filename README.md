@@ -1,5 +1,5 @@
 # Tomato Live
-Order dispatch and live tracking backend (Java 21, no external libraries).
+Order dispatch and live tracking backend (Java 21, only the PostgreSQL JDBC driver).
 
 ## Run
     cp .env.example .env        # edit the values
@@ -15,9 +15,12 @@ Or: `docker build -t tomato . && docker run --env-file .env -p 8080:8080 tomato`
 - Tracking: SSE at GET /api/orders/:id/track with a Bearer header.
 
 ## Feature status
-Done: M1, M2, M3, M4, M5, M6.
-Partial: M7 (rule-based, no LLM yet), /docs (route list only, no schemas).
-To do: persistence, simulator (G2), JUnit tests, bonus.
+- M1 to M6 done. M7: Claude tool calls when ANTHROPIC_API_KEY is set, rule-based fallback otherwise. Ops delays: GET /api/ops/delays.
+- G1: `java -Doffer.ms=200 -Dsilent.ms=1000 -cp out tomato.RaceTest`. G2: `python3 scripts/simulate.py`.
+- Bonus: order batching (same restaurant, drops within 2 km, preferred over the nearest empty rider); rate limits on login and support.
+- Persistence: set DATABASE_URL (jdbc:postgresql://host:5432/db?user=..&password=..). A snapshot is saved every second; a crash can lose the last second. Run with `-cp out:postgresql.jar`.
+- Demo logins (set DEMO_PASSWORD): customer@demo.local, restaurant@demo.local, rider@demo.local.
 
 ## AI usage log
 - 21 Dec: Claude generated the first version (src, scripts, docs). Add your own review notes here.
+- 21 Dec: Claude added LLM support, batching, rate limits, race tests, simulator and API docs.

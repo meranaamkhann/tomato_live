@@ -8,13 +8,13 @@ import java.util.concurrent.*;
  * that is what prevents double assignment. This holds for ONE running instance only.
  */
 final class Core {
-    static final long OFFER_MS = 30_000, SILENT_MS = 60_000;
-    static final double RADIUS_KM = 5, CELL = 0.01, KMPH = 20;
+    static final long OFFER_MS = Long.getLong("offer.ms", 30_000), SILENT_MS = Long.getLong("silent.ms", 60_000);
+    static final double BATCH_KM = 2, RADIUS_KM = 5, CELL = 0.01, KMPH = 20;
 
-    static final class Rider { String id, cell; int capacity, load; double lat, lng; long lastPing; }
-    static final class Restaurant { String id; double lat, lng; }
-    static final class Offer { String id, orderId, riderId, status = "pending"; long expiresAt; }
-    static final class Order {
+    static final class Rider implements java.io.Serializable { String id, cell; int capacity, load; double lat, lng; long lastPing; }
+    static final class Restaurant implements java.io.Serializable { String id; double lat, lng; }
+    static final class Offer implements java.io.Serializable { String id, orderId, riderId, status = "pending"; long expiresAt; }
+    static final class Order implements java.io.Serializable {
         String id, customerId, restaurantId, riderId, status = "PLACED";
         double total, lat, lng; boolean paid; long createdAt = now(), changedAt = now();
         Offer offer; Set<String> tried = new HashSet<>();
@@ -28,6 +28,28 @@ final class Core {
     private final Map<String, String[]> idempotency = new HashMap<>();
     private final Set<String> events = new HashSet<>();
     private final Map<String, List<BlockingQueue<String>>> subscribers = new HashMap<>();
+
+    private final Map<String, List<Order>> active = new HashMap<>();   // riderId -> orders being carried
+
+    /** Everything that must survive a restart, written as one object graph so shared references stay shared. */
+    synchronized byte[] save(Object users) throws java.io.IOException {
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var out = new java.io.ObjectOutputStream(bytes)) {
+            for (Object part : new Object[] {riders, restaurants, orders, offers, grid, idempotency, events, active, users})
+                out.writeObject(part);
+        }
+        return bytes.toByteArray();
+    }
+    @SuppressWarnings("unchecked")
+    synchronized void load(byte[] data, Map<String, String[]> users) throws Exception {
+        try (var in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(data))) {
+            for (Map<?, ?> target : List.of(riders, restaurants, orders, offers, grid, idempotency))
+                ((Map<Object, Object>) target).putAll((Map<Object, Object>) in.readObject());
+            events.addAll((Set<String>) in.readObject());
+            active.putAll((Map<String, List<Order>>) in.readObject());
+            users.putAll((Map<String, String[]>) in.readObject());
+        }
+    }
 
     static long now() { return System.currentTimeMillis(); }
     static String id(String prefix) { return prefix + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16); }
@@ -98,6 +120,7 @@ final class Core {
         o.status = to; o.changedAt = now();
         if (to.equals("CANCELLED")) release(o, "cancelled");
         if (to.equals("DELIVERED")) riders.get(o.riderId).load--;
+        if (closed(o) && o.riderId != null) active.get(o.riderId).remove(o);
         publish(o);
         return view(o);
     }
@@ -123,8 +146,7 @@ final class Core {
             r.cell = next;
         }
         r.lat = lat; r.lng = lng; r.lastPing = now();
-        for (Order o : orders.values())
-            if (riderId.equals(o.riderId) && !closed(o)) publish(o);
+        active.getOrDefault(riderId, List.of()).forEach(this::publish);
     }
 
     static double km(double lat1, double lng1, double lat2, double lng2) {
@@ -133,7 +155,9 @@ final class Core {
     }
 
     /** Nearest online rider with spare capacity, reading only grid cells inside the radius. */
-    private Rider nearest(Restaurant at, Set<String> skip) {
+    private Rider nearest(Order o) {
+        Restaurant at = restaurants.get(o.restaurantId);
+        boolean bestBatches = false;
         int latSpan = (int) Math.ceil(RADIUS_KM / 111 / CELL);
         int lngSpan = (int) Math.ceil(RADIUS_KM / (111 * Math.max(0.2, Math.cos(Math.toRadians(at.lat)))) / CELL);
         int y = (int) Math.floor(at.lat / CELL), x = (int) Math.floor(at.lng / CELL);
@@ -141,11 +165,23 @@ final class Core {
         for (int dy = -latSpan; dy <= latSpan; dy++)
             for (int dx = -lngSpan; dx <= lngSpan; dx++)
                 for (Rider r : grid.getOrDefault((y + dy) + ":" + (x + dx), Set.of())) {
-                    if (r.load >= r.capacity || now() - r.lastPing > SILENT_MS || skip.contains(r.id)) continue;
+                    if (r.load >= r.capacity || now() - r.lastPing > SILENT_MS || o.tried.contains(r.id)) continue;
                     double d = km(at.lat, at.lng, r.lat, r.lng);
-                    if (d <= bestKm) { best = r; bestKm = d; }
+                    if (d > RADIUS_KM) continue;
+                    boolean batches = partner(r.id, o) != null;     // same pickup, nearby drop: preferred
+                    if (best == null || (batches && !bestBatches) || (batches == bestBatches && d < bestKm)) {
+                        best = r; bestKm = d; bestBatches = batches;
+                    }
                 }
         return best;
+    }
+
+    /** Another order this rider has not picked up, from the same restaurant, dropping close to this one. */
+    private Order partner(String riderId, Order o) {
+        for (Order p : active.getOrDefault(riderId, List.of()))
+            if (p != o && p.status.equals("READY") && p.restaurantId.equals(o.restaurantId)
+                    && km(p.lat, p.lng, o.lat, o.lng) <= BATCH_KM) return p;
+        return null;
     }
 
     /** One dispatch pass; called only by the background worker. */
@@ -156,7 +192,7 @@ final class Core {
                 if (now() < o.offer.expiresAt) continue;
                 release(o, "expired");
             }
-            Rider r = nearest(restaurants.get(o.restaurantId), o.tried);
+            Rider r = nearest(o);
             if (r == null) { o.tried.clear(); continue; }   // start a new round on the next pass
             var f = new Offer();
             f.id = id("off"); f.orderId = o.id; f.riderId = r.id; f.expiresAt = now() + OFFER_MS;
@@ -178,6 +214,7 @@ final class Core {
         if (f.status.equals("accepted")) return view(o);    // safe retry
         if (!f.status.equals("pending") || now() >= f.expiresAt) throw conflict("offer_expired", "Offer is no longer available");
         f.status = "accepted"; o.riderId = riderId; o.offer = null; o.changedAt = now();
+        active.computeIfAbsent(riderId, k -> new ArrayList<>()).add(o);
         publish(o);
         return view(o);
     }
@@ -209,9 +246,31 @@ final class Core {
                     : km(r.lat, r.lng, s.lat, s.lng) + km(s.lat, s.lng, o.lat, o.lng);
             eta = Math.round(d / KMPH * 3600);
         }
+        Order other = o.riderId == null ? null : partner(o.riderId, o);
+        if (eta != null && other != null && other.createdAt <= o.createdAt)   // the older order is dropped first
+            eta += Math.round(km(other.lat, other.lng, o.lat, o.lng) / KMPH * 3600);
+        m.put("batched_with", other == null ? null : other.id);
         m.put("eta_seconds", eta);
         m.put("rider_location", seen ? Map.of("lat", r.lat, "lng", r.lng) : null);
         return m;
+    }
+
+    /** For ops: every open order that has a delay reason. */
+    synchronized List<Object> delays() {
+        var out = new ArrayList<>();
+        for (Order o : orders.values()) {
+            String reason = Support.delayReason(this, o);
+            if (!reason.equals("NONE")) out.add(Map.of("order_id", o.id, "status", o.status, "reason", reason));
+        }
+        return out;
+    }
+
+    private final Map<String, long[]> hits = new HashMap<>();
+    synchronized void limit(String key, int perMinute) {
+        long minute = now() / 60_000;
+        long[] h = hits.computeIfAbsent(key, k -> new long[2]);
+        if (h[0] != minute) { h[0] = minute; h[1] = 0; }
+        if (++h[1] > perMinute) throw new ApiException(429, "rate_limited", "Too many requests, try again in a minute");
     }
 
     synchronized BlockingQueue<String> subscribe(String orderId, String user, String role) {

@@ -23,8 +23,17 @@ public final class Main {
     }
 
     public static void main(String[] args) throws IOException {
+        Store.start(core, users);
         String admin = System.getenv("ADMIN_PASSWORD");
-        if (admin != null && !admin.isBlank()) createUser("admin@tomato.local", admin, "admin", "adm_1");
+        if (admin != null && !admin.isBlank() && !users.containsKey("admin@tomato.local")) createUser("admin@tomato.local", admin, "admin", "adm_1");
+        String demo = System.getenv("DEMO_PASSWORD");   // test logins that survive restarts
+        if (demo != null && !demo.isBlank() && !users.containsKey("customer@demo.local")) {
+            createUser("customer@demo.local", demo, "customer", "cus_de");
+            createUser("restaurant@demo.local", demo, "restaurant", "res_de");
+            createUser("rider@demo.local", demo, "rider", "rid_de");
+            core.addRestaurant("res_de", 28.6139, 77.2090);
+            core.addRider("rid_de", 2);
+        }
         var worker = Executors.newSingleThreadScheduledExecutor();
         worker.scheduleWithFixedDelay(() -> {
             try { core.dispatch(); } catch (Exception e) { e.printStackTrace(); }
@@ -97,11 +106,13 @@ public final class Main {
         String r = method + " " + path.replaceAll("/(ord|rid|off)_[0-9a-f]+", "/:id");
 
         switch (r) {
+            case "GET /api/ops/delays" -> { user(x, "admin"); send(x, 200, Map.of("delays", core.delays())); }
             case "GET /health" -> send(x, 200, Map.of("ok", true));
             case "GET /docs" -> docs(x);
             case "POST /api/auth/register" -> register(x, object(raw));
             case "POST /api/auth/login" -> {
                 var b = object(raw);
+                core.limit("login:" + text(b, "email"), 10);
                 String[] row = users.get(text(b, "email"));
                 String password = text(b, "password");
                 if (row == null || !MessageDigest.isEqual(row[3].getBytes(),
@@ -131,7 +142,8 @@ public final class Main {
             case "POST /api/payments/webhook" -> webhook(x, raw);
             case "POST /api/support/ask" -> {
                 var u = user(x, "customer");
-                send(x, 200, Support.ask(core, text(object(raw), "order_id"), u[0], u[1]));
+                core.limit("support:" + u[0], 20);
+                send(x, 200, Llm.ask(core, object(raw), u[0], u[1]));
             }
             default -> throw new ApiException(404, "not_found", "No such route");
         }
@@ -223,14 +235,32 @@ public final class Main {
 
     static void docs(HttpExchange x) throws IOException {
         var paths = new LinkedHashMap<String, Map<String, Object>>();
-        for (String route : ("post /api/auth/register,post /api/auth/login,post /api/orders,get /api/orders/{id},"
-                + "post /api/orders/{id}/status,get /api/orders/{id}/track,post /api/riders/{id}/location,"
-                + "get /api/riders/{id}/offers,post /api/riders/{id}/offers/{offerId}/accept,"
-                + "post /api/payments/webhook,post /api/support/ask,post /api/eval/actors").split(",")) {
-            String[] a = route.split(" ");
-            paths.computeIfAbsent(a[1], k -> new LinkedHashMap<>())
-                    .put(a[0], Map.of("summary", route, "responses", Map.of("200", Map.of("description", "OK"))));
+        String[][] routes = {   // method, path, body example, needs token
+            {"post", "/api/auth/register", "{\"email\":\"a@b.co\",\"password\":\"secret123\",\"role\":\"customer\"}", ""},
+            {"post", "/api/auth/login", "{\"email\":\"a@b.co\",\"password\":\"secret123\"}", ""},
+            {"post", "/api/orders", "{\"restaurant_id\":\"res_de\",\"items\":[{\"name\":\"dosa\",\"qty\":1,\"price\":90}]}", "y"},
+            {"get", "/api/orders/{id}", "", "y"}, {"get", "/api/orders/{id}/track", "", "y"},
+            {"post", "/api/orders/{id}/status", "{\"status\":\"ACCEPTED\"}", "y"},
+            {"post", "/api/riders/{id}/location", "{\"lat\":28.61,\"lng\":77.2}", "y"},
+            {"get", "/api/riders/{id}/offers", "", "y"}, {"post", "/api/riders/{id}/offers/{offerId}/accept", "", "y"},
+            {"post", "/api/payments/webhook", "{\"id\":\"evt_1\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"ord_x\",\"amount\":90}}", ""},
+            {"post", "/api/support/ask", "{\"order_id\":\"ord_x\",\"question\":\"Where is my order?\"}", "y"},
+            {"get", "/api/ops/delays", "", "y"},
+            {"post", "/api/eval/actors", "{\"riders\":1,\"restaurants\":1,\"customers\":1,\"near\":{\"lat\":28.61,\"lng\":77.2},\"rider_capacity\":2}", ""}};
+        for (String[] r : routes) {
+            var op = new LinkedHashMap<String, Object>();
+            var params = new ArrayList<>();
+            for (var m = java.util.regex.Pattern.compile("\\{(\\w+)}").matcher(r[1]); m.find(); )
+                params.add(Map.of("name", m.group(1), "in", "path", "required", true, "schema", Map.of("type", "string")));
+            if (r[1].equals("/api/orders") || r[1].endsWith("webhook"))
+                params.add(Map.of("name", r[1].endsWith("webhook") ? "X-Signature" : "Idempotency-Key", "in", "header", "required", true, "schema", Map.of("type", "string")));
+            op.put("parameters", params);
+            if (!r[2].isEmpty()) op.put("requestBody", Map.of("content", Map.of("application/json", Map.of("example", Json.parse(r[2])))));
+            if (!r[3].isEmpty()) op.put("security", List.of(Map.of("bearer", List.of())));
+            op.put("responses", Map.of("2XX", Map.of("description", "Success"), "4XX", Map.of("description", "{error:{code,message}}")));
+            paths.computeIfAbsent(r[1], k -> new LinkedHashMap<>()).put(r[0], op);
         }
-        send(x, 200, Map.of("openapi", "3.0.3", "info", Map.of("title", "Tomato Live", "version", "0.1"), "paths", paths));
+        send(x, 200, Map.of("openapi", "3.0.3", "info", Map.of("title", "Tomato Live", "version", "0.2"), "paths", paths,
+                "components", Map.of("securitySchemes", Map.of("bearer", Map.of("type", "http", "scheme", "bearer")))));
     }
 }
