@@ -281,6 +281,18 @@ final class Core {
         return out;
     }
 
+    /** Counts only, no personal data: safe to show on a public page. */
+    synchronized Map<String, Object> stats() {
+        var byStatus = new TreeMap<String, Integer>();
+        orders.values().forEach(o -> byStatus.merge(o.status, 1, Integer::sum));
+        long online = riders.values().stream().filter(r -> now() - r.lastPing <= SILENT_MS).count();
+        long busy = riders.values().stream().filter(r -> r.load > 0).count();
+        var reasons = new TreeMap<String, Integer>();
+        orders.values().forEach(o -> { String why = Support.delayReason(this, o); if (!why.equals("NONE")) reasons.merge(why, 1, Integer::sum); });
+        return Map.of("orders", orders.size(), "by_status", byStatus, "riders", riders.size(),
+                "riders_online", online, "riders_busy", busy, "delay_reasons", reasons);
+    }
+
     private final Map<String, long[]> hits = new HashMap<>();
     synchronized void limit(String key, int perMinute) {
         long minute = now() / 60_000;

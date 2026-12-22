@@ -11,6 +11,8 @@ Or: `docker build -t tomato . && docker run --env-file .env -p 8080:8080 tomato`
 
 Deployment: see DEPLOY.md. Security checks: `python3 scripts/security_test.py` (fresh server).
 
+Live dashboard: open the root URL (counts only). API: /docs.
+
 ## Usage
 - Test logins: register via POST /api/auth/register {email, password, role}; restaurants also send lat, lng. Admin: admin@tomato.local with ADMIN_PASSWORD.
 - Order body: {"restaurant_id", "items": [{"name","qty","price"}], "drop": {"lat","lng"}}. Prices come from the client (no menu yet).

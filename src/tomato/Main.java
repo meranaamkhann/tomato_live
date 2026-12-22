@@ -108,6 +108,8 @@ public final class Main {
 
         switch (r) {
             case "GET /api/ops/delays" -> { user(x, "admin"); send(x, 200, Map.of("delays", core.delays())); }
+            case "GET /api/public/stats" -> send(x, 200, core.stats());
+            case "GET /" -> page(x);
             case "GET /health" -> send(x, 200, Map.of("ok", true));
             case "GET /docs" -> docs(x);
             case "POST /api/auth/register" -> register(x, object(raw));
@@ -269,4 +271,35 @@ public final class Main {
         send(x, 200, Map.of("openapi", "3.0.3", "info", Map.of("title", "Tomato Live", "version", "0.2"), "paths", paths,
                 "components", Map.of("securitySchemes", Map.of("bearer", Map.of("type", "http", "scheme", "bearer")))));
     }
+
+    static void page(HttpExchange x) throws IOException {
+        byte[] out = PAGE.getBytes(StandardCharsets.UTF_8);
+        x.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
+        x.sendResponseHeaders(200, out.length);
+        try (var os = x.getResponseBody()) { os.write(out); }
+    }
+
+    static final String PAGE = """
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Tomato Live</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#1a1a1a;--card:#f4f4f4;--muted:#666;--red:#d63a2f}
+@media(prefers-color-scheme:dark){:root{--bg:#161616;--fg:#eee;--card:#252525;--muted:#aaa}}
+body{font:16px system-ui;background:var(--bg);color:var(--fg);max-width:720px;margin:2rem auto;padding:0 1rem}
+h1{color:var(--red)} .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.75rem}
+.card{background:var(--card);border-radius:10px;padding:1rem}.n{font-size:2rem;font-weight:700}.l{color:var(--muted);font-size:.85rem}
+a{color:var(--red)}
+</style>
+<h1>Tomato Live</h1>
+<p>Order dispatch and live tracking backend. This page shows live counts only. <a href=/docs>API docs</a></p>
+<div class=grid id=g></div><h3>Orders by status</h3><div class=grid id=s></div><h3>Delay reasons</h3><div class=grid id=d></div>
+<script>
+const card=(n,l)=>`<div class=card><div class=n>${n}</div><div class=l>${l}</div></div>`;
+async function tick(){try{const r=await (await fetch('/api/public/stats')).json();
+g.innerHTML=card(r.orders,'orders')+card(r.riders_online+' / '+r.riders,'riders online')+card(r.riders_busy,'riders carrying');
+s.innerHTML=Object.entries(r.by_status).map(([k,v])=>card(v,k)).join('')||'<span class=l>none yet</span>';
+d.innerHTML=Object.entries(r.delay_reasons).map(([k,v])=>card(v,k)).join('')||'<span class=l>no delays</span>';}catch(e){}}
+tick();setInterval(tick,2000);
+</script>
+""";
 }
