@@ -1,0 +1,13 @@
+import fs from 'fs';
+const java = fs.readFileSync('../src/tomato/Pages.java', 'utf8');
+const code = java.slice(java.indexOf('/*DEMO*/'), java.indexOf('/*END*/'));
+const { makeApi, follow, runDemo } = new Function(code + '; return {makeApi, follow, runDemo};')();
+const base = 'http://localhost:8080', seen = [], logs = []; let last = null, track;
+const ui = { log: m => logs.push(m), points() {}, rider() {}, order: o => { seen.push(o.status); last = o; } };
+const ctl = new AbortController();
+const id = await runDemo(makeApi(base), ui, (oid, tok) => { track = follow(base, oid, tok, ui.order, ctl.signal).catch(() => {}); });
+await new Promise(r => setTimeout(r, 500)); ctl.abort();
+const order = [...new Set(seen)];
+console.log('statuses seen:', order.join(' > '), '| eta seen:', last && last.eta_seconds, '| logs:', logs.length);
+for (const s of ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED']) if (!order.includes(s)) throw new Error('missing ' + s);
+console.log('DEMO PAGE LOGIC PASSED');

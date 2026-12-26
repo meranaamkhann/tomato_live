@@ -134,6 +134,8 @@ final class Core {
         return view(o);
     }
 
+    synchronized double totalOf(String orderId) { return order(orderId).total; }
+
     synchronized Map<String, Object> pay(String eventId, String orderId, double amount) {
         if (events.contains(eventId)) throw conflict("replayed_event", "Event already processed");
         Order o = order(orderId);

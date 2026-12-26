@@ -11,7 +11,7 @@ Or: `docker build -t tomato . && docker run --env-file .env -p 8080:8080 tomato`
 
 Deployment: see DEPLOY.md. Security checks: `python3 scripts/security_test.py` (fresh server).
 
-Live dashboard: open the root URL (counts only). API: /docs.
+Live dashboard: the root URL (counts and map only). Demo console: /demo runs a full delivery in the browser (needs EVAL_ENABLED=true). API: /docs.
 
 ## Usage
 - Test logins: register via POST /api/auth/register {email, password, role}; restaurants also send lat, lng. Admin: admin@tomato.local with ADMIN_PASSWORD.
@@ -32,8 +32,11 @@ Live dashboard: open the root URL (counts only). API: /docs.
 - Surge-aware assignment: when waiting orders exceed free rider slots, dispatch searches 1.6x wider and batches within 3 km; shown as SURGE on the dashboard.
 - Live map on the root page (anonymous dots only). JUnit: `scripts/run_junit.sh` (9 tests).
 
+- Frontend: / (live dashboard and map), /demo (one-click delivery demo), /docs (Swagger). `scripts/check_live.py URL` tests a deployed server.
+
 ## AI usage log
 - 21 Dec: Claude generated the first version (src, scripts, docs). Add your own review notes here.
 - 21 Dec: Claude added LLM support, batching, rate limits, race tests, simulator and API docs.
 - 21 Dec: Claude added database tables, silent-rider reassignment, dispatch history, security tests and deploy files.
 - 21 Dec: Claude added queue-driven dispatch, Swagger UI, surge logic, live map and JUnit tests.
+- 21 Dec: Claude added the demo console, live checker and docs.

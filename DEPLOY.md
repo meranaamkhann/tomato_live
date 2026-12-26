@@ -9,3 +9,9 @@ Notes
 - A free Render service sleeps after 15 idle minutes. Add an uptime monitor on /health every 5 minutes, or use the paid Starter plan, which is safer during evaluation.
 - Check the current free limits of both services; they must last until 31 Jan.
 - Run one instance only.
+
+# After every push
+1. Wait for Render to show Live, then open /demo and press Run live demo.
+2. `python3 scripts/check_live.py https://YOUR-APP.onrender.com` should end with ALL CHECKS PASSED.
+3. Required on Render: EVAL_ENABLED=true, WEBHOOK_SECRET=whsec_aiopen_r2_test, a DATABASE_URL, JWT_SECRET.
+4. If it fails, open Render > Logs and look for "Database write failed" or "Could not restore state" (usually a wrong DATABASE_URL).

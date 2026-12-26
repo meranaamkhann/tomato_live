@@ -119,6 +119,12 @@ public final class Main {
 
         switch (r) {
             case "GET /api/ops/delays" -> { user(x, "admin"); send(x, 200, Map.of("delays", core.delays())); }
+            case "GET /demo" -> page(x, Pages.DEMO);
+            case "POST /api/eval/pay" -> {   // stands in for the payment provider in the demo page
+                if (!EVAL) throw new ApiException(404, "not_found", "No such route");
+                String id = text(object(raw), "order_id");
+                send(x, 200, core.pay("demo-" + Core.id("evt"), id, core.totalOf(id)));
+            }
             case "GET /api/public/map" -> send(x, 200, core.mapData());
             case "GET /api/public/stats" -> send(x, 200, core.stats());
             case "GET /" -> page(x);
@@ -312,7 +318,7 @@ canvas{width:100%;background:var(--card);border-radius:10px}.card{background:var
 a{color:var(--red)}
 </style>
 <h1>Tomato Live</h1>
-<p>Order dispatch and live tracking backend. This page shows live counts only. <a href=/docs>API docs</a></p>
+<p>Order dispatch and live tracking backend. This page shows live counts only. <a href=/demo>Run the live demo</a> <a href=/docs>API docs</a></p>
 <canvas id=m width=680 height=300></canvas><div id=b class=l></div>
 <div class=grid id=g></div><h3>Orders by status</h3><div class=grid id=s></div><h3>Delay reasons</h3><div class=grid id=d></div>
 <script>
