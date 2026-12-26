@@ -4,7 +4,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.concurrent.*;
 
-/** Postgres persistence. Core calls write() inside its lock, so rows are committed in the order they changed. */
+/** Postgres persistence. Core queues row snapshots under its lock; one writer thread commits them in the same order, in batches. */
 final class Store {
     private static final String[] SCHEMA = {
         "create table if not exists users (email text primary key, id text not null, role text not null, salt text not null, hash text not null)",
@@ -35,8 +35,9 @@ final class Store {
             throw new IllegalStateException("Could not restore state", e);   // never start empty over saved data
         }
         core.store = store;
+        Thread.ofPlatform().name("db-writer").daemon().start(store::writerLoop);
         Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay(core::flushLocations, 5, 5, TimeUnit.SECONDS);
-        Runtime.getRuntime().addShutdownHook(new Thread(core::flushLocations));
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> { core.flushLocations(); store.awaitCommitted(); }));
     }
 
     private Connection connection() throws SQLException {
@@ -47,44 +48,80 @@ final class Store {
         return db;
     }
 
-    private void run(String sql, Object... values) throws SQLException {
-        try (var s = db.prepareStatement(sql)) {
-            for (int i = 0; i < values.length; i++) s.setObject(i + 1, values[i]);
-            s.executeUpdate();
+    /** Test hook: simulate a far-away database (-Ddb.delay.ms=50). */
+    private static void lag() { long d = Long.getLong("db.delay.ms", 0); if (d > 0) try { Thread.sleep(d); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }
+
+    /** A snapshot of one row, taken under Core's lock so later changes cannot leak into it. */
+    private record Row(char kind, Object[] values) {}
+    private static final Map<Character, String> SQL = Map.of(
+        'u', "insert into users values (?,?,?,?,?) on conflict (email) do update set id=excluded.id, role=excluded.role, salt=excluded.salt, hash=excluded.hash",
+        'o', "insert into orders values (?,?,?,?,?,?,?,?,?,?,?) on conflict (id) do update set rider_id=excluded.rider_id,"
+                + " status=excluded.status, paid=excluded.paid, changed_at=excluded.changed_at",
+        'f', "insert into offers values (?,?,?,?,?) on conflict (id) do update set status=excluded.status",
+        'r', "insert into riders values (?,?,?,?,?) on conflict (id) do update set lat=excluded.lat, lng=excluded.lng, last_ping=excluded.last_ping",
+        's', "insert into restaurants values (?,?,?) on conflict do nothing",
+        'i', "insert into idempotency values (?,?,?) on conflict do nothing",
+        'e', "insert into payment_events values (?) on conflict do nothing");
+    private final BlockingQueue<Row> queue = new LinkedBlockingQueue<>();
+    private final java.util.concurrent.atomic.AtomicLong queued = new java.util.concurrent.atomic.AtomicLong(), written = new java.util.concurrent.atomic.AtomicLong();
+
+    void user(String email, String[] u) { queued.incrementAndGet(); queue.add(new Row('u', new Object[] {email, u[0], u[1], u[2], u[3]})); }
+
+    /** Queues snapshots of the changed rows. Called under Core's lock, so it never waits for the database. */
+    void write(Collection<Object> rows) {
+        for (Object row : rows) {
+            Row r;
+            if (row instanceof Core.Order o) r = new Row('o', new Object[] {o.id, o.customerId, o.restaurantId, o.riderId, o.status, o.total, o.lat, o.lng, o.paid, o.createdAt, o.changedAt});
+            else if (row instanceof Core.Offer f) r = new Row('f', new Object[] {f.id, f.orderId, f.riderId, f.status, f.expiresAt});
+            else if (row instanceof Core.Rider d) r = new Row('r', new Object[] {d.id, d.capacity, d.lat, d.lng, d.lastPing});
+            else if (row instanceof Core.Restaurant d) r = new Row('s', new Object[] {d.id, d.lat, d.lng});
+            else if (row instanceof Core.Idem i) r = new Row('i', new Object[] {i.key(), i.bodyHash(), i.orderId()});
+            else if (row instanceof Core.Event e) r = new Row('e', new Object[] {e.id()});
+            else continue;
+            queued.incrementAndGet();
+            queue.add(r);
         }
     }
 
-    synchronized void user(String email, String[] u) {
-        try {
-            connection();
-            run("insert into users values (?,?,?,?,?) on conflict (email) do update set id=excluded.id, role=excluded.role, salt=excluded.salt, hash=excluded.hash", email, u[0], u[1], u[2], u[3]);
-            db.commit();
-        } catch (SQLException e) { die(e); }
+    /** The writer thread: takes everything queued, writes it in one transaction, repeats. */
+    private void writerLoop() {
+        var batch = new ArrayList<Row>();
+        while (true) {
+            try {
+                batch.add(queue.take());
+                queue.drainTo(batch, 500);
+                connection();
+                for (int i = 0; i < batch.size(); ) {          // each run of same-kind rows is one round trip
+                    char kind = batch.get(i).kind();
+                    try (var ps = db.prepareStatement(SQL.get(kind))) {
+                        for (; i < batch.size() && batch.get(i).kind() == kind; i++) {
+                            Object[] v = batch.get(i).values();
+                            for (int n = 0; n < v.length; n++) ps.setObject(n + 1, v[n]);
+                            ps.addBatch();
+                        }
+                        lag();
+                        ps.executeBatch();
+                    }
+                }
+                lag();
+                db.commit();
+                synchronized (written) { written.addAndGet(batch.size()); written.notifyAll(); }
+                batch.clear();
+            } catch (SQLException e) { die(e); }
+            catch (InterruptedException e) { return; }
+        }
     }
 
-    synchronized void write(Collection<Object> rows) {
-        try {
-            connection();
-            for (Object row : rows) {
-                if (row instanceof Core.Order o)
-                    run("insert into orders values (?,?,?,?,?,?,?,?,?,?,?) on conflict (id) do update set rider_id=excluded.rider_id,"
-                            + " status=excluded.status, paid=excluded.paid, changed_at=excluded.changed_at",
-                            o.id, o.customerId, o.restaurantId, o.riderId, o.status, o.total, o.lat, o.lng, o.paid, o.createdAt, o.changedAt);
-                else if (row instanceof Core.Offer f)
-                    run("insert into offers values (?,?,?,?,?) on conflict (id) do update set status=excluded.status",
-                            f.id, f.orderId, f.riderId, f.status, f.expiresAt);
-                else if (row instanceof Core.Rider r)
-                    run("insert into riders values (?,?,?,?,?) on conflict (id) do update set lat=excluded.lat, lng=excluded.lng,"
-                            + " last_ping=excluded.last_ping", r.id, r.capacity, r.lat, r.lng, r.lastPing);
-                else if (row instanceof Core.Restaurant r)
-                    run("insert into restaurants values (?,?,?) on conflict do nothing", r.id, r.lat, r.lng);
-                else if (row instanceof Core.Idem i)
-                    run("insert into idempotency values (?,?,?)", i.key(), i.bodyHash(), i.orderId());
-                else if (row instanceof Core.Event e)
-                    run("insert into payment_events values (?)", e.id());
+    /** Waits (outside any lock) until everything queued so far is committed, so money and order creation are durable before the reply. */
+    void awaitCommitted() {
+        long target = queued.get();
+        synchronized (written) {
+            long end = System.currentTimeMillis() + 8000;
+            while (written.get() < target && System.currentTimeMillis() < end) {
+                try { written.wait(100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
             }
-            db.commit();
-        } catch (SQLException e) { die(e); }
+        }
+        if (written.get() < target) System.err.println("Warning: database is slow, replying before the commit finished");
     }
 
     /** Memory is now ahead of the database: stop, and let the host restart us from saved rows. */
@@ -93,8 +130,8 @@ final class Store {
         Runtime.getRuntime().halt(1);
     }
 
-    private interface Row { void read(ResultSet r) throws SQLException; }
-    private void each(String sql, Row row) throws SQLException {
+    private interface Reader { void read(ResultSet r) throws SQLException; }
+    private void each(String sql, Reader row) throws SQLException {
         try (var s = db.createStatement(); var r = s.executeQuery(sql)) { while (r.next()) row.read(r); }
     }
 

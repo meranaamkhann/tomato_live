@@ -38,6 +38,7 @@ final class Core {
     final java.util.concurrent.ArrayBlockingQueue<Boolean> wake = new java.util.concurrent.ArrayBlockingQueue<>(1);
     /** Surge: more waiting orders than free rider slots. Dispatch then searches wider and batches more. */
     volatile boolean surge;
+    long offerMs = OFFER_MS;   // tests shorten or lengthen it per instance
     private double radius = RADIUS_KM, batchKm = BATCH_KM;
     Store store;                                          // null = memory only
     private final Set<Object> dirty = new LinkedHashSet<>();   // changed rows, in the order they changed
@@ -222,7 +223,7 @@ final class Core {
             Rider r = nearest(o);
             if (r == null) { o.tried.clear(); continue; }   // start a new round on the next pass
             var f = new Offer();
-            f.id = id("off"); f.orderId = o.id; f.riderId = r.id; f.expiresAt = now() + OFFER_MS;
+            f.id = id("off"); f.orderId = o.id; f.riderId = r.id; f.expiresAt = now() + offerMs;
             r.load++;                                       // capacity is reserved when the offer is made
             offers.put(f.id, f);
             o.offer = f; o.tried.add(r.id);
@@ -306,7 +307,14 @@ final class Core {
         long busy = riders.values().stream().filter(r -> r.load > 0).count();
         var reasons = new TreeMap<String, Integer>();
         orders.values().forEach(o -> { String why = Support.delayReason(this, o); if (!why.equals("NONE")) reasons.merge(why, 1, Integer::sum); });
-        return Map.of("surge", surge, "orders", orders.size(), "by_status", byStatus, "riders", riders.size(),
+        var recent = new ArrayList<>();
+        var all = new ArrayList<>(orders.values());
+        for (int i = all.size() - 1; i >= 0 && recent.size() < 8; i--) {
+            Order o = all.get(i);
+            recent.add(Map.of("ref", o.id.substring(o.id.length() - 4), "status", o.status, "paid", o.paid,
+                    "age_s", (now() - o.createdAt) / 1000, "rider", o.riderId != null, "restaurant", o.restaurantId.substring(Math.max(0, o.restaurantId.length() - 4))));
+        }
+        return Map.of("recent", recent, "surge", surge, "orders", orders.size(), "by_status", byStatus, "riders", riders.size(),
                 "riders_online", online, "riders_busy", busy, "delay_reasons", reasons);
     }
 

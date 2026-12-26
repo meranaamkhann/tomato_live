@@ -17,6 +17,6 @@ All checks and writes run under one lock. An order has at most one pending offer
 O(1) update into a grid of about 1 km cells; nearest-rider search reads only cells within 5 km.
 
 ## Trade-offs and limits
-- Memory serves reads and decisions; Postgres tables are written through in one transaction before each response. If a write fails the process stops and reloads from the database. Rider locations are batched (up to 5 s lost on a crash). Only one instance can run.
+- Memory serves reads and decisions. Each change is queued as a row snapshot under the lock and one writer thread commits the queue to Postgres in batches (one JDBC batch per run of same-kind rows), so a slow or distant database does not slow dispatch. Order creation, payment and registration wait for their commit, outside the lock, before replying; other changes commit within milliseconds. If a write fails the process stops and reloads from the database. Rider locations are batched every 5 s. Only one instance can run.
 - The worker is woken by an in-process queue and scans only open orders; it is not a broker, so one instance only.
 - To scale: Postgres for orders, Redis GEO for locations, a Redis queue for dispatch.

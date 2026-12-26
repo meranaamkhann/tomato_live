@@ -107,6 +107,9 @@ public final class Main {
         createUser(email, password, role, id);
     }
 
+    /** Waits for queued database writes, outside any lock. */
+    static void committed() { if (core.store != null) core.store.awaitCommitted(); }
+
     static void createUser(String email, String password, String role, String id) {
         byte[] salt = new byte[16];
         new SecureRandom().nextBytes(salt);
@@ -187,6 +190,7 @@ public final class Main {
         createUser(text(b, "email"), password, role, id);
         if (role.equals("rider")) core.addRider(id, 2);
         if (shop) core.addRestaurant(id, lat, lng);
+        committed();
         send(x, 201, Map.of("id", id, "token", auth.token(id, role)));
     }
 
@@ -210,8 +214,10 @@ public final class Main {
         var at = core.restaurants.get(restaurantId);
         double lat = drop != null ? lat(drop) : at == null ? 0 : at.lat;
         double lng = drop != null ? lng(drop) : at == null ? 0 : at.lng;
-        send(x, 201, core.create(u[0], key, Base64.getEncoder().encodeToString(Auth.hmac("body", raw)),
-                restaurantId, Math.round(total * 100) / 100.0, lat, lng));
+        var created = core.create(u[0], key, Base64.getEncoder().encodeToString(Auth.hmac("body", raw)),
+                restaurantId, Math.round(total * 100) / 100.0, lat, lng);
+        committed();
+        send(x, 201, created);
     }
 
     static void actors(HttpExchange x, Map<?, ?> b) throws IOException {
@@ -244,7 +250,9 @@ public final class Main {
         var b = object(raw);
         if (!"payment.succeeded".equals(b.get("type"))) throw new ApiException(400, "validation_error", "Unsupported event type");
         var d = (Map<?, ?>) b.get("data");
-        send(x, 200, core.pay(text(b, "id"), text(d, "order_id"), num(d, "amount", 0, 1e9)));
+        var paid = core.pay(text(b, "id"), text(d, "order_id"), num(d, "amount", 0, 1e9));
+        committed();
+        send(x, 200, paid);
     }
 
     static void track(HttpExchange x, String orderId) throws Exception {
@@ -308,34 +316,76 @@ public final class Main {
 
     static final String PAGE = """
 <!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Tomato Live</title>
+<title>Tomato Live - dispatch and tracking</title>
 <style>
-:root{color-scheme:light dark;--bg:#fff;--fg:#1a1a1a;--card:#f4f4f4;--muted:#666;--red:#d63a2f}
-@media(prefers-color-scheme:dark){:root{--bg:#161616;--fg:#eee;--card:#252525;--muted:#aaa}}
-body{font:16px system-ui;background:var(--bg);color:var(--fg);max-width:720px;margin:2rem auto;padding:0 1rem}
-h1{color:var(--red)} .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.75rem}
-canvas{width:100%;background:var(--card);border-radius:10px}.card{background:var(--card);border-radius:10px;padding:1rem}.n{font-size:2rem;font-weight:700}.l{color:var(--muted);font-size:.85rem}
-a{color:var(--red)}
+:root{color-scheme:light dark;--bg:#fafafa;--fg:#1a1a1a;--card:#fff;--line:#e5e5e5;--muted:#6b6b6b;--red:#d63a2f;--ok:#2a9d4a;--warn:#e8a100;--blue:#4a7fd6}
+@media(prefers-color-scheme:dark){:root{--bg:#121212;--fg:#eee;--card:#1e1e1e;--line:#333;--muted:#aaa}}
+*{box-sizing:border-box}body{font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0}
+main{max-width:900px;margin:0 auto;padding:1.2rem 1rem 3rem}
+header{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap;margin-bottom:.4rem}
+h1{color:var(--red);margin:0;font-size:1.6rem}h2{font-size:1.05rem;margin:1.6rem 0 .6rem}
+.live{display:flex;align-items:center;gap:.4rem;color:var(--muted);font-size:.85rem}.dot{width:.6rem;height:.6rem;border-radius:50%;background:var(--muted)}.dot.on{background:var(--ok)}
+.links a{margin-right:.8rem}a{color:var(--red);text-decoration:none}a:hover{text-decoration:underline}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:.7rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:.9rem 1rem}.n{font-size:1.9rem;font-weight:700;line-height:1.1}.l{color:var(--muted);font-size:.82rem}
+.surge{border-color:var(--warn);background:rgba(232,161,0,.12)}
+canvas{width:100%;height:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.legend{display:flex;gap:1rem;flex-wrap:wrap;color:var(--muted);font-size:.82rem;margin-top:.4rem}.legend i{display:inline-block;width:.7rem;height:.7rem;border-radius:50%;margin-right:.3rem}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;font-size:.92rem}
+th,td{text-align:left;padding:.5rem .8rem;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600;font-size:.8rem}tr:last-child td{border-bottom:0}
+.chip{display:inline-block;padding:.1rem .6rem;border-radius:99px;font-size:.78rem;background:var(--line)}.chip.DELIVERED{background:var(--ok);color:#fff}.chip.READY,.chip.PICKED_UP{background:var(--blue);color:#fff}.chip.CANCELLED{background:var(--red);color:#fff}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.7rem}.steps b{color:var(--red)}
+.empty{color:var(--muted);padding:.8rem}
 </style>
-<h1>Tomato Live</h1>
-<p>Order dispatch and live tracking backend. This page shows live counts only. <a href=/docs>API docs</a></p>
-<canvas id=m width=680 height=300></canvas><div id=b class=l></div>
-<div class=grid id=g></div><h3>Orders by status</h3><div class=grid id=s></div><h3>Delay reasons</h3><div class=grid id=d></div>
+<main>
+<header><h1>Tomato Live</h1><span class=live><span class=dot id=dot></span><span id=upd>connecting</span></span></header>
+<div class=links><a href=/docs>API docs</a><a href=/openapi.json>OpenAPI JSON</a><a href=/health>Health</a></div>
+<p class=l>Backend for order dispatch and live tracking: payments, nearest-rider offers, tracking and ETA. This page shows live counts only, with no personal data.</p>
+<div class=grid id=g></div>
+<h2>Live map</h2>
+<canvas id=m width=860 height=340></canvas>
+<div class=legend><span><i style=background:#d63a2f></i>restaurant</span><span><i style=background:#e8a100></i>order waiting for a rider</span><span><i style=background:#4a7fd6></i>free rider</span><span><i style=background:#2a9d4a></i>rider carrying an order</span></div>
+<h2>Recent orders</h2>
+<table><thead><tr><th>Order</th><th>Status</th><th>Payment</th><th>Rider</th><th>Age</th></tr></thead><tbody id=t></tbody></table>
+<div id=te class=empty hidden>No orders yet. They appear here as soon as one is placed.</div>
+<h2>Why orders are late</h2>
+<div class=grid id=d></div>
+<h2>How an order moves</h2>
+<div class=steps>
+<div class=card><b>1. Place and pay.</b><div class=l>The order is created once per Idempotency-Key. A signed payment webhook accepts it.</div></div>
+<div class=card><b>2. Dispatch.</b><div class=l>When the food is READY, the nearest free rider gets an offer and has 30 seconds to accept.</div></div>
+<div class=card><b>3. Safe by design.</b><div class=l>One live offer per order and rider capacity are enforced under one lock and by a database index.</div></div>
+<div class=card><b>4. Track.</b><div class=l>Customers stream rider location, status and ETA over SSE.</div></div>
+</div>
+</main>
 <script>
-const card=(n,l)=>`<div class=card><div class=n>${n}</div><div class=l>${l}</div></div>`;
-async function tick(){try{const r=await (await fetch('/api/public/stats')).json();
-g.innerHTML=(r.surge?card('SURGE','more waiting orders than free riders'):'')+card(r.orders,'orders')+card(r.riders_online+' / '+r.riders,'riders online')+card(r.riders_busy,'riders carrying');
-s.innerHTML=Object.entries(r.by_status).map(([k,v])=>card(v,k)).join('')||'<span class=l>none yet</span>';
-d.innerHTML=Object.entries(r.delay_reasons).map(([k,v])=>card(v,k)).join('')||'<span class=l>no delays</span>';}catch(e){}}
-async function draw(){try{const r=await (await fetch('/api/public/map')).json();
-const pts=[...r.riders,...r.restaurants,...r.orders];const c=m.getContext('2d');c.clearRect(0,0,m.width,m.height);
-if(!pts.length){b.textContent='No riders yet';return}
-const la=pts.map(p=>p[0]),lo=pts.map(p=>p[1]),a0=Math.min(...la),a1=Math.max(...la)||a0,o0=Math.min(...lo),o1=Math.max(...lo);
-const X=v=>20+(o1==o0?.5:(v-o0)/(o1-o0))*(m.width-40),Y=v=>m.height-20-(a1==a0?.5:(v-a0)/(a1-a0))*(m.height-40);
-const dot=(p,col,sz)=>{c.fillStyle=col;c.beginPath();c.arc(X(p[1]),Y(p[0]),sz,0,7);c.fill()};
-r.orders.forEach(p=>dot(p,'#e8a100',4));r.restaurants.forEach(p=>dot(p,'#d63a2f',7));r.riders.forEach(p=>dot(p,p[2]?'#2a9d4a':'#4a7fd6',4));
-b.textContent='red: restaurants, amber: waiting drops, blue: free riders, green: riders carrying orders';}catch(e){}}
-tick();draw();setInterval(tick,2000);setInterval(draw,2000);
+const $=id=>document.getElementById(id);
+const card=(n,l,cls)=>'<div class="card '+(cls||'')+'"><div class=n>'+n+'</div><div class=l>'+l+'</div></div>';
+const age=s=>s<90?s+' s':s<5400?Math.round(s/60)+' min':Math.round(s/3600)+' h';
+const WHY={PAYMENT_PENDING:'payment pending',RESTAURANT_SLOW:'restaurant slow',NO_RIDER_AVAILABLE:'no rider available',RIDER_OFFLINE:'rider offline',TRANSIT_DELAY:'slow delivery'};
+async function stats(){
+  const r=await (await fetch('/api/public/stats')).json();
+  $('g').innerHTML=(r.surge?card('SURGE','more waiting orders than free riders','surge'):'')+card(r.orders,'orders')+card(r.riders_online+' / '+r.riders,'riders online')+card(r.riders_busy,'riders carrying')+card(r.by_status.DELIVERED||0,'delivered');
+  $('t').innerHTML=r.recent.map(o=>'<tr><td>#'+o.ref+'</td><td><span class="chip '+o.status+'">'+o.status.replace('_',' ')+'</span></td><td>'+(o.paid?'paid':'unpaid')+'</td><td>'+(o.rider?'assigned':'-')+'</td><td>'+age(o.age_s)+'</td></tr>').join('');
+  $('te').hidden=r.recent.length>0;
+  const why=Object.entries(r.delay_reasons);
+  $('d').innerHTML=why.length?why.map(([k,v])=>card(v,WHY[k]||k)).join(''):'<div class=empty>No delayed orders right now.</div>';
+}
+async function map(){
+  const r=await (await fetch('/api/public/map')).json();
+  const c=$('m').getContext('2d');c.clearRect(0,0,860,340);
+  const pts=[...r.riders,...r.restaurants,...r.orders];
+  if(!pts.length){c.fillStyle='#888';c.font='16px system-ui';c.fillText('No riders online yet',30,40);return}
+  const la=pts.map(p=>p[0]),lo=pts.map(p=>p[1]),a0=Math.min(...la),a1=Math.max(...la),o0=Math.min(...lo),o1=Math.max(...lo);
+  const X=v=>30+(o1==o0?.5:(v-o0)/(o1-o0))*800,Y=v=>310-(a1==a0?.5:(v-a0)/(a1-a0))*280;
+  const dot=(p,col,sz)=>{c.fillStyle=col;c.beginPath();c.arc(X(p[1]),Y(p[0]),sz,0,7);c.fill()};
+  r.orders.forEach(p=>dot(p,'#e8a100',5));r.restaurants.forEach(p=>dot(p,'#d63a2f',8));r.riders.forEach(p=>dot(p,p[2]?'#2a9d4a':'#4a7fd6',5));
+}
+async function tick(){
+  try{await Promise.all([stats(),map()]);$('dot').className='dot on';$('upd').textContent='live, updated '+new Date().toLocaleTimeString()}
+  catch(e){$('dot').className='dot';$('upd').textContent='cannot reach the server, retrying'}
+}
+tick();setInterval(tick,2000);
 </script>
 """;
 

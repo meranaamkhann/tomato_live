@@ -23,8 +23,10 @@ for r in a["riders"]: threading.Thread(target=drive, args=(r,), daemon=True).sta
 start = time.time()
 mine = set()
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 200
-for i in range(N):
-    mine.add(t.ready_order(a, i, f"sim{start}-{i}"))
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(25) as pool:
+    mine.update(pool.map(lambda i: t.ready_order(a, i, f"sim{start}-{i}"), range(N)))
+print(f"{N} orders created and READY in {time.time() - start:.0f}s")
 while not mine <= done and time.time() - start < 300: time.sleep(1)
 stop.set()
 print(f"delivered {len(mine & done)}/{N} in {time.time() - start:.0f}s")

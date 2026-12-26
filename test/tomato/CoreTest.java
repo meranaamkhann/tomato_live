@@ -53,6 +53,7 @@ class CoreTest {
     }
 
     @Test void nearestRiderGetsTheOffer() {
+        c.offerMs = 60_000;
         c.addRider("near", 2); c.addRider("far", 2);
         c.ping("near", 28.601, 77.2); c.ping("far", 28.63, 77.2);
         ready("1", 28.61);
@@ -62,6 +63,7 @@ class CoreTest {
     }
 
     @Test void parallelDispatchNeverDoubleAssignsOrExceedsCapacity() throws Exception {
+        c.offerMs = 60_000;
         for (int i = 0; i < 20; i++) { c.addRider("r" + i, 2); c.ping("r" + i, 28.6 + i * 0.0001, 77.2); }
         for (int i = 0; i < 60; i++) ready("o" + i, 28.61 + i * 0.0001);
         try (var pool = Executors.newFixedThreadPool(8)) {
@@ -79,6 +81,7 @@ class CoreTest {
     }
 
     @Test void lateAcceptIsRejectedAndOrderMovesOn() throws Exception {
+        c.offerMs = 200;
         c.addRider("a", 1); c.addRider("b", 1);
         c.ping("a", 28.6, 77.2); c.ping("b", 28.61, 77.2);
         ready("1", 28.61);
@@ -92,6 +95,7 @@ class CoreTest {
     }
 
     @Test void silentRiderIsOfflineAndLosesUnpickedOrder() throws Exception {
+        c.offerMs = 60_000;
         c.addRider("a", 1);
         c.ping("a", 28.6, 77.2);
         String id = ready("1", 28.61);
@@ -103,6 +107,7 @@ class CoreTest {
     }
 
     @Test void surgeWidensTheSearchRadius() {
+        c.offerMs = 60_000;
         c.addRider("far", 1);
         c.ping("far", 28.654, 77.2);          // about 6 km from the restaurant
         ready("1", 28.61);
