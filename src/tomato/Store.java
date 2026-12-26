@@ -57,7 +57,7 @@ final class Store {
     synchronized void user(String email, String[] u) {
         try {
             connection();
-            run("insert into users values (?,?,?,?,?) on conflict do nothing", email, u[0], u[1], u[2], u[3]);
+            run("insert into users values (?,?,?,?,?) on conflict (email) do update set id=excluded.id, role=excluded.role, salt=excluded.salt, hash=excluded.hash", email, u[0], u[1], u[2], u[3]);
             db.commit();
         } catch (SQLException e) { die(e); }
     }

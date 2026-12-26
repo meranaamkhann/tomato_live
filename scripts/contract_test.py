@@ -20,6 +20,11 @@ assert len(offers) == 1 and offers[0]["order_id"] == o["id"], offers   # worker 
 assert call("POST", f"/api/riders/{r['id']}/offers/{offers[0]['offer_id']}/accept", token=r["token"])[0] == 200
 eta = call("GET", f"/api/orders/{o['id']}", token=c["token"])[1]["eta_seconds"]
 assert 0 < eta < 3600, eta
+ask = lambda q: call("POST", "/api/support/ask", {"order_id": o["id"], "question": q}, c["token"])[1]
+a1, a2 = ask("Where is my order?")["answer"], ask("Why is it late?")["answer"]
+assert "READY" in a1 and "Estimated arrival" in a1, a1
+assert "No delay is detected" in a2 or "running late because" in a2, a2
+assert a1 != a2
 html = urllib.request.urlopen(urllib.request.Request(BASE + "/docs", headers={"Accept": "text/html"})).read()
 assert b"swagger" in html.lower()
 assert json.load(urllib.request.urlopen(BASE + "/docs"))["openapi"].startswith("3")

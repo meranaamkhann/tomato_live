@@ -25,14 +25,14 @@ public final class Main {
     public static void main(String[] args) throws IOException {
         Store.start(core, users);
         String admin = System.getenv("ADMIN_PASSWORD");
-        if (admin != null && !admin.isBlank() && !users.containsKey("admin@tomato.local")) createUser("admin@tomato.local", admin, "admin", "adm_1");
-        String demo = System.getenv("DEMO_PASSWORD");   // test logins that survive restarts
-        if (demo != null && !demo.isBlank() && !users.containsKey("customer@demo.local")) {
-            createUser("customer@demo.local", demo, "customer", "cus_de");
-            createUser("restaurant@demo.local", demo, "restaurant", "res_de");
-            createUser("rider@demo.local", demo, "rider", "rid_de");
-            core.addRestaurant("res_de", 28.6139, 77.2090);
-            core.addRider("rid_de", 2);
+        if (admin != null && !admin.isBlank()) setUser("admin@tomato.local", admin, "admin", "adm_1");
+        String demo = System.getenv("DEMO_PASSWORD");   // test logins; the password follows the setting on every start
+        if (demo != null && !demo.isBlank()) {
+            setUser("customer@demo.local", demo, "customer", "cus_de");
+            setUser("restaurant@demo.local", demo, "restaurant", "res_de");
+            setUser("rider@demo.local", demo, "rider", "rid_de");
+            if (!core.restaurants.containsKey("res_de")) core.addRestaurant("res_de", 28.6139, 77.2090);
+            if (!core.riders.containsKey("rid_de")) core.addRider("rid_de", 2);
         }
         Thread.ofPlatform().name("dispatch-worker").daemon().start(() -> {   // wakes at once for a new READY order, else every 300 ms for expiries
             while (true) {
@@ -101,6 +101,12 @@ public final class Main {
         if (!u[1].equals("admin") && !u[0].equals(riderId)) throw Core.forbidden();
     }
 
+    /** Creates the user, or resets the password of a fixed account (admin, demo). */
+    static void setUser(String email, String password, String role, String id) {
+        users.remove(email);
+        createUser(email, password, role, id);
+    }
+
     static void createUser(String email, String password, String role, String id) {
         byte[] salt = new byte[16];
         new SecureRandom().nextBytes(salt);
@@ -119,12 +125,6 @@ public final class Main {
 
         switch (r) {
             case "GET /api/ops/delays" -> { user(x, "admin"); send(x, 200, Map.of("delays", core.delays())); }
-            case "GET /demo" -> page(x, Pages.DEMO);
-            case "POST /api/eval/pay" -> {   // stands in for the payment provider in the demo page
-                if (!EVAL) throw new ApiException(404, "not_found", "No such route");
-                String id = text(object(raw), "order_id");
-                send(x, 200, core.pay("demo-" + Core.id("evt"), id, core.totalOf(id)));
-            }
             case "GET /api/public/map" -> send(x, 200, core.mapData());
             case "GET /api/public/stats" -> send(x, 200, core.stats());
             case "GET /" -> page(x);
@@ -318,7 +318,7 @@ canvas{width:100%;background:var(--card);border-radius:10px}.card{background:var
 a{color:var(--red)}
 </style>
 <h1>Tomato Live</h1>
-<p>Order dispatch and live tracking backend. This page shows live counts only. <a href=/demo>Run the live demo</a> <a href=/docs>API docs</a></p>
+<p>Order dispatch and live tracking backend. This page shows live counts only. <a href=/docs>API docs</a></p>
 <canvas id=m width=680 height=300></canvas><div id=b class=l></div>
 <div class=grid id=g></div><h3>Orders by status</h3><div class=grid id=s></div><h3>Delay reasons</h3><div class=grid id=d></div>
 <script>

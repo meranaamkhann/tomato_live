@@ -14,7 +14,8 @@ final class Llm {
 
     static Map<String, Object> ask(Core core, Map<?, ?> body, String user, String role) {
         String orderId = Main.text(body, "order_id");
-        var fallback = Support.ask(core, orderId, user, role);     // also enforces ownership
+        String asked = body.get("question") instanceof String q0 ? q0 : "";
+        var fallback = Support.ask(core, orderId, user, role, asked);     // also enforces ownership
         String key = System.getenv("ANTHROPIC_API_KEY");
         if (key == null || key.isBlank()) return fallback;
         try {

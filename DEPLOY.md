@@ -11,7 +11,7 @@ Notes
 - Run one instance only.
 
 # After every push
-1. Wait for Render to show Live, then open /demo and press Run live demo.
+1. Wait for Render to show Live.
 2. `python3 scripts/check_live.py https://YOUR-APP.onrender.com` should end with ALL CHECKS PASSED.
-3. Required on Render: EVAL_ENABLED=true, WEBHOOK_SECRET=whsec_aiopen_r2_test, a DATABASE_URL, JWT_SECRET.
+3. Required on Render: EVAL_ENABLED=true (the brief's test hook; turn it off once grading is over), WEBHOOK_SECRET=whsec_aiopen_r2_test, a DATABASE_URL, JWT_SECRET.
 4. If it fails, open Render > Logs and look for "Database write failed" or "Could not restore state" (usually a wrong DATABASE_URL).

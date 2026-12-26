@@ -1,42 +1,72 @@
 # Tomato Live
-Order dispatch and live tracking backend (Java 21, only the PostgreSQL JDBC driver).
+Order dispatch and live tracking backend. Java 21; the only library is the PostgreSQL JDBC driver.
 
-## Run
-    cp .env.example .env        # edit the values
+- API docs (Swagger UI): `/docs` (JSON: `/openapi.json`). Dashboard with live counts and map: `/`.
+- Architecture, data model and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md). Deployment: [DEPLOY.md](DEPLOY.md).
+
+## Run locally
+    cp .env.example .env        # fill in the values
     set -a; . ./.env; set +a
-    javac -d out src/tomato/*.java && java -cp out tomato.Main
-    python3 scripts/test.py     # in a second terminal, on a fresh server
+    javac -d out src/tomato/*.java && java -cp out:/usr/share/java/postgresql.jar tomato.Main
 
-Or: `docker build -t tomato . && docker run --env-file .env -p 8080:8080 tomato`
+Without `DATABASE_URL` it runs in memory only. With it, orders, offers, payments and users are committed to Postgres before each response and restored on restart; rider locations are saved every 5 s.
+Docker: `docker build -t tomato . && docker run --env-file .env -p 8080:8080 tomato`
 
-Deployment: see DEPLOY.md. Security checks: `python3 scripts/security_test.py` (fresh server).
+## Environment variables
+| Name | Purpose |
+|---|---|
+| JWT_SECRET (required) | signs login tokens |
+| WEBHOOK_SECRET (required) | payment webhook HMAC key (`whsec_aiopen_r2_test` for the evaluation) |
+| DATABASE_URL | `jdbc:postgresql://HOST/DB?user=..&password=..&sslmode=require` |
+| EVAL_ENABLED | `true` turns on `POST /api/eval/actors` (the brief's test hook) |
+| ADMIN_PASSWORD | creates/updates admin@tomato.local |
+| DEMO_PASSWORD | creates/updates the demo logins below |
+| ANTHROPIC_API_KEY | enables LLM answers for `/api/support/ask` |
 
-Live dashboard: the root URL (counts and map only). Demo console: /demo runs a full delivery in the browser (needs EVAL_ENABLED=true). API: /docs.
+## Test logins
+Set `DEMO_PASSWORD=tomato-demo-2026` (a throwaway password used only for these demo accounts).
 
-## Usage
-- Test logins: register via POST /api/auth/register {email, password, role}; restaurants also send lat, lng. Admin: admin@tomato.local with ADMIN_PASSWORD.
-- Order body: {"restaurant_id", "items": [{"name","qty","price"}] or "total", "drop": {"lat","lng"}} (common alternative field names are accepted). Payment success auto-accepts the order.
-- Tracking: SSE at GET /api/orders/:id/track with a Bearer header.
+| Role | Email | Password |
+|---|---|---|
+| customer | customer@demo.local | tomato-demo-2026 |
+| restaurant | restaurant@demo.local | tomato-demo-2026 |
+| rider | rider@demo.local | tomato-demo-2026 |
+| admin | admin@tomato.local | the value of ADMIN_PASSWORD |
+
+Log in with `POST /api/auth/login {email, password}` and use the token as `Authorization: Bearer ...`. New users: `POST /api/auth/register {email, password, role}` (restaurants also send `lat`, `lng`).
+
+## Using the API
+- Order: `POST /api/orders` with an `Idempotency-Key` header and `{"restaurant_id", "items": [{"name","qty","price"}] (or "total"), "drop": {"lat","lng"}}`. Common alternative field names are accepted.
+- Payment: the provider sends `POST /api/payments/webhook` signed with `X-Signature: t=<unix>,v1=<hmac>`. Success accepts the order; before that the restaurant gets 409.
+- Dispatch: when an order is READY the nearest free rider gets an offer (`GET /api/riders/:id/offers`) and has 30 s to `POST .../offers/:offerId/accept`.
+- Tracking: `GET /api/orders/:id/track` (SSE, Bearer header) streams status, rider location and ETA.
+- Support: `POST /api/support/ask {"order_id", "question"}`; ops: `GET /api/ops/delays` (admin).
+- Why a rider was chosen: `GET /api/orders/:id/dispatch` (restaurant or admin).
 
 ## Feature status
-- M1 to M6 done. M7: Claude tool calls when ANTHROPIC_API_KEY is set, rule-based fallback otherwise. Ops delays: GET /api/ops/delays.
-- G1: `java -Doffer.ms=200 -Dsilent.ms=1000 -cp out tomato.RaceTest`. G2: `python3 scripts/simulate.py`.
-- Bonus: order batching (same restaurant, drops within 2 km, preferred over the nearest empty rider); rate limits on login and support.
-- Persistence: set DATABASE_URL (JDBC URL). Orders, offers, payments and users are committed before the response; rider locations every 5 s. Run with `-cp out:postgresql.jar`.
-- GET /api/orders/:id/dispatch shows why each rider was offered the order.
-- Demo logins (set DEMO_PASSWORD): customer@demo.local, restaurant@demo.local, rider@demo.local.
+| Item | Status |
+|---|---|
+| M1 auth, roles, validation, one error format | done |
+| M2 state machine, idempotent creation | done |
+| M3 location store (grid index), offline after 60 s | done, in-memory grid, not Redis/PostGIS |
+| M4 dispatch, 30 s offers, no double assignment, capacity | done |
+| M5 live tracking and ETA | done (straight-line distance x 1.3 at 20 km/h) |
+| M6 signed, idempotent payment webhook | done |
+| M7 AI support, delay classification | done; with `ANTHROPIC_API_KEY` Claude answers through tool calls, otherwise a rule-based answer that uses the question |
+| G1 dispatch race tests | `scripts/run_junit.sh` (9 JUnit tests), `tomato.RaceTest` |
+| G2 simulator | `python3 scripts/simulate.py URL 300` |
+| Bonus | batching of 2 orders, surge-aware radius, rate limiting (login, support) |
+| Not done | multiple instances (one lock, one process), proper menu/price check |
 
-- Queue-driven dispatch worker, Swagger UI at /docs (JSON at /openapi.json), tolerant field names, ETA with a 1.3 road factor.
-- All tests: `scripts/run_all_tests.sh` (needs Java 21, Python 3, Postgres optional).
-
-- Surge-aware assignment: when waiting orders exceed free rider slots, dispatch searches 1.6x wider and batches within 3 km; shown as SURGE on the dashboard.
-- Live map on the root page (anonymous dots only). JUnit: `scripts/run_junit.sh` (9 tests).
-
-- Frontend: / (live dashboard and map), /demo (one-click delivery demo), /docs (Swagger). `scripts/check_live.py URL` tests a deployed server.
+## Tests
+`scripts/run_all_tests.sh` starts a fresh server and runs the race, security, contract, end-to-end and simulator tests. `python3 scripts/check_live.py URL` checks a deployed server.
 
 ## AI usage log
-- 21 Dec: Claude generated the first version (src, scripts, docs). Add your own review notes here.
-- 21 Dec: Claude added LLM support, batching, rate limits, race tests, simulator and API docs.
-- 21 Dec: Claude added database tables, silent-rider reassignment, dispatch history, security tests and deploy files.
-- 21 Dec: Claude added queue-driven dispatch, Swagger UI, surge logic, live map and JUnit tests.
-- 21 Dec: Claude added the demo console, live checker and docs.
+- Tool: Claude (claude.ai chat). Used for the design, the code in `src/` and `scripts/`, the tests and the documents, between 21 and 27 Dec.
+- Everything was compiled and run, and the tests above were run against a real Postgres database before each version was pushed.
+
+## Review notes
+- Security: a demo-only payment shortcut let anyone mark an order paid when `EVAL_ENABLED=true`. It was found in review, and removed together with the demo page that used it. Payments now come only through the signed webhook.
+- Fixed in review: demo and admin passwords did not change after a restart; zero-value orders could be created; an order whose rider went silent after accepting stayed stuck; support replies ignored the question.
+- Verified: no order is ever offered to two riders (JUnit parallel test, a 300-order simulation, and a database query for duplicate live offers), no rider exceeds capacity, forged, stale and replayed webhooks are rejected, and data survives a killed server.
+- Limits I know about: one process only; the grid index and ETA are simple; the order body format is not specified in the brief, so several field names are accepted.

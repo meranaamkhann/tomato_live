@@ -10,7 +10,4 @@ for t in security_test contract_test test simulate; do
   python3 $t.py || { kill $(cat /tmp/tomato.pid); exit 1; }
   kill $(cat /tmp/tomato.pid); sleep 1
 done
-(cd ..; java -cp out tomato.Main >/dev/null 2>&1 & echo $! > /tmp/tomato.pid); sleep 2
-node demo_page_test.mjs || { kill $(cat /tmp/tomato.pid); exit 1; }
-kill $(cat /tmp/tomato.pid)
 echo "EVERYTHING PASSED"
