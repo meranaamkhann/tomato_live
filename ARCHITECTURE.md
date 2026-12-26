@@ -3,7 +3,7 @@
 flowchart LR
   C[Clients] --> API[HTTP API]
   API --> Core[Core: in-memory state]
-  W[Dispatch worker, every 300 ms] --> Core
+  W[Dispatch worker: wakes on READY, sweeps every 300 ms] --> Core
   Core --> SSE[SSE subscriber queues] --> C
   P[Payment provider] -->|signed webhook| API
 ```
@@ -18,5 +18,5 @@ O(1) update into a grid of about 1 km cells; nearest-rider search reads only cel
 
 ## Trade-offs and limits
 - Memory serves reads and decisions; Postgres tables are written through in one transaction before each response. If a write fails the process stops and reloads from the database. Rider locations are batched (up to 5 s lost on a crash). Only one instance can run.
-- The worker polls READY orders (the database-free form of a queue) and scans all orders; a ping does too.
+- The worker is woken by an in-process queue and scans only open orders; it is not a broker, so one instance only.
 - To scale: Postgres for orders, Redis GEO for locations, a Redis queue for dispatch.

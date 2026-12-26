@@ -2,3 +2,4 @@ out/
 .env
 *.zip
 __pycache__/
+out-test/

@@ -114,6 +114,7 @@ final class Store {
             o.lat = r.getDouble("lat"); o.lng = r.getDouble("lng"); o.paid = r.getBoolean("paid");
             o.createdAt = r.getLong("created_at"); o.changedAt = r.getLong("changed_at");
             core.orders.put(o.id, o);
+            if (o.status.equals("READY")) core.open.add(o);
             if (o.riderId != null && !Core.closed(o)) {
                 core.riders.get(o.riderId).load++;
                 core.active.computeIfAbsent(o.riderId, k -> new ArrayList<>()).add(o);

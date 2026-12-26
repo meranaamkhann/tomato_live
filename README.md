@@ -15,7 +15,7 @@ Live dashboard: open the root URL (counts only). API: /docs.
 
 ## Usage
 - Test logins: register via POST /api/auth/register {email, password, role}; restaurants also send lat, lng. Admin: admin@tomato.local with ADMIN_PASSWORD.
-- Order body: {"restaurant_id", "items": [{"name","qty","price"}], "drop": {"lat","lng"}}. Prices come from the client (no menu yet).
+- Order body: {"restaurant_id", "items": [{"name","qty","price"}] or "total", "drop": {"lat","lng"}} (common alternative field names are accepted). Payment success auto-accepts the order.
 - Tracking: SSE at GET /api/orders/:id/track with a Bearer header.
 
 ## Feature status
@@ -26,7 +26,14 @@ Live dashboard: open the root URL (counts only). API: /docs.
 - GET /api/orders/:id/dispatch shows why each rider was offered the order.
 - Demo logins (set DEMO_PASSWORD): customer@demo.local, restaurant@demo.local, rider@demo.local.
 
+- Queue-driven dispatch worker, Swagger UI at /docs (JSON at /openapi.json), tolerant field names, ETA with a 1.3 road factor.
+- All tests: `scripts/run_all_tests.sh` (needs Java 21, Python 3, Postgres optional).
+
+- Surge-aware assignment: when waiting orders exceed free rider slots, dispatch searches 1.6x wider and batches within 3 km; shown as SURGE on the dashboard.
+- Live map on the root page (anonymous dots only). JUnit: `scripts/run_junit.sh` (9 tests).
+
 ## AI usage log
 - 21 Dec: Claude generated the first version (src, scripts, docs). Add your own review notes here.
 - 21 Dec: Claude added LLM support, batching, rate limits, race tests, simulator and API docs.
 - 21 Dec: Claude added database tables, silent-rider reassignment, dispatch history, security tests and deploy files.
+- 21 Dec: Claude added queue-driven dispatch, Swagger UI, surge logic, live map and JUnit tests.

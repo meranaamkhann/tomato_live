@@ -1,4 +1,4 @@
-"""200 orders and 100 moving riders. Run: python3 scripts/simulate.py [base_url]"""
+"""N orders and 100 moving riders. Run: python3 scripts/simulate.py [base_url]"""
 import random, sys, threading, time
 import test_lib as t
 
@@ -22,8 +22,9 @@ def drive(r):
 for r in a["riders"]: threading.Thread(target=drive, args=(r,), daemon=True).start()
 start = time.time()
 mine = set()
-for i in range(200):
+N = int(sys.argv[2]) if len(sys.argv) > 2 else 200
+for i in range(N):
     mine.add(t.ready_order(a, i, f"sim{start}-{i}"))
-while not mine <= done and time.time() - start < 180: time.sleep(1)
+while not mine <= done and time.time() - start < 300: time.sleep(1)
 stop.set()
-print(f"delivered {len(mine & done)}/200 in {time.time() - start:.0f}s")
+print(f"delivered {len(mine & done)}/{N} in {time.time() - start:.0f}s")

@@ -9,7 +9,7 @@ import java.util.concurrent.*;
  */
 final class Core {
     static final long OFFER_MS = Long.getLong("offer.ms", 30_000), SILENT_MS = Long.getLong("silent.ms", 60_000);
-    static final double BATCH_KM = 2, RADIUS_KM = 5, CELL = 0.01, KMPH = 20;
+    static final double ROAD = 1.3, BATCH_KM = 2, RADIUS_KM = 5, CELL = 0.01, KMPH = 20;
 
     static final class Rider { String id, cell; int capacity, load; double lat, lng; long lastPing; }
     static final class Restaurant { String id; double lat, lng; }
@@ -33,6 +33,12 @@ final class Core {
 
     record Idem(String key, String bodyHash, String orderId) {}
     record Event(String id) {}
+    /** READY orders not yet picked up: the only orders dispatch looks at. */
+    final Set<Order> open = new LinkedHashSet<>();
+    final java.util.concurrent.ArrayBlockingQueue<Boolean> wake = new java.util.concurrent.ArrayBlockingQueue<>(1);
+    /** Surge: more waiting orders than free rider slots. Dispatch then searches wider and batches more. */
+    volatile boolean surge;
+    private double radius = RADIUS_KM, batchKm = BATCH_KM;
     Store store;                                          // null = memory only
     private final Set<Object> dirty = new LinkedHashSet<>();   // changed rows, in the order they changed
     private final Set<Rider> moved = new HashSet<>();
@@ -100,13 +106,14 @@ final class Core {
         authorize(o, user, role);
         String from = o.status;
         boolean legal = switch (to) {
-            case "ACCEPTED" -> from.equals("PLACED");
+            case "ACCEPTED" -> from.equals("PLACED") || from.equals("ACCEPTED");
             case "READY" -> from.equals("ACCEPTED");
             case "PICKED_UP" -> from.equals("READY") && o.riderId != null;
             case "DELIVERED" -> from.equals("PICKED_UP");
             case "CANCELLED" -> from.equals("PLACED") || from.equals("ACCEPTED") || from.equals("READY");
             default -> false;
         };
+        if (to.equals("ACCEPTED") && from.equals("ACCEPTED") && !o.paid) legal = false;
         if (!legal) throw conflict("illegal_transition", from + " -> " + to + " is not allowed");
         boolean allowed = role.equals("admin") || switch (to) {
             case "ACCEPTED", "READY" -> role.equals("restaurant");
@@ -115,7 +122,10 @@ final class Core {
         };
         if (!allowed) throw forbidden();
         if (to.equals("ACCEPTED") && !o.paid) throw conflict("payment_required", "Payment has not succeeded");
+        if (to.equals("ACCEPTED") && from.equals("ACCEPTED")) return view(o);
         o.status = to; o.changedAt = now();
+        if (to.equals("READY")) { open.add(o); wake.offer(true); }
+        if (to.equals("PICKED_UP") || to.equals("CANCELLED")) open.remove(o);
         if (to.equals("CANCELLED")) release(o, "cancelled");
         if (to.equals("DELIVERED")) riders.get(o.riderId).load--;
         if (closed(o) && o.riderId != null) active.get(o.riderId).remove(o);
@@ -131,7 +141,9 @@ final class Core {
         if (o.status.equals("CANCELLED")) throw conflict("order_cancelled", "Order is cancelled");
         events.add(eventId);
         o.paid = true;
-        touch(new Event(eventId)); touch(o); note(o, "payment succeeded"); flush();
+        if (o.status.equals("PLACED")) { o.status = "ACCEPTED"; o.changedAt = now(); note(o, "payment succeeded, accepted"); }
+        else note(o, "payment succeeded");
+        touch(new Event(eventId)); touch(o); flush();
         publish(o);
         return view(o);
     }
@@ -159,16 +171,16 @@ final class Core {
     private Rider nearest(Order o) {
         Restaurant at = restaurants.get(o.restaurantId);
         boolean bestBatches = false;
-        int latSpan = (int) Math.ceil(RADIUS_KM / 111 / CELL);
-        int lngSpan = (int) Math.ceil(RADIUS_KM / (111 * Math.max(0.2, Math.cos(Math.toRadians(at.lat)))) / CELL);
+        int latSpan = (int) Math.ceil(radius / 111 / CELL);
+        int lngSpan = (int) Math.ceil(radius / (111 * Math.max(0.2, Math.cos(Math.toRadians(at.lat)))) / CELL);
         int y = (int) Math.floor(at.lat / CELL), x = (int) Math.floor(at.lng / CELL);
-        Rider best = null; double bestKm = RADIUS_KM;
+        Rider best = null; double bestKm = radius;
         for (int dy = -latSpan; dy <= latSpan; dy++)
             for (int dx = -lngSpan; dx <= lngSpan; dx++)
                 for (Rider r : grid.getOrDefault((y + dy) + ":" + (x + dx), Set.of())) {
                     if (r.load >= r.capacity || now() - r.lastPing > SILENT_MS || o.tried.contains(r.id)) continue;
                     double d = km(at.lat, at.lng, r.lat, r.lng);
-                    if (d > RADIUS_KM) continue;
+                    if (d > radius) continue;
                     boolean batches = partner(r.id, o) != null;     // same pickup, nearby drop: preferred
                     if (best == null || (batches && !bestBatches) || (batches == bestBatches && d < bestKm)) {
                         best = r; bestKm = d; bestBatches = batches;
@@ -181,13 +193,18 @@ final class Core {
     private Order partner(String riderId, Order o) {
         for (Order p : active.getOrDefault(riderId, List.of()))
             if (p != o && p.status.equals("READY") && p.restaurantId.equals(o.restaurantId)
-                    && km(p.lat, p.lng, o.lat, o.lng) <= BATCH_KM) return p;
+                    && km(p.lat, p.lng, o.lat, o.lng) <= batchKm) return p;
         return null;
     }
 
     /** One dispatch pass; called only by the background worker. */
     synchronized void dispatch() {
-        for (Order o : orders.values()) {
+        long waiting = open.stream().filter(o -> o.riderId == null && o.offer == null).count();
+        long free = riders.values().stream().filter(r -> now() - r.lastPing <= SILENT_MS).mapToLong(r -> Math.max(0, r.capacity - r.load)).sum();
+        surge = waiting > free;
+        radius = surge ? RADIUS_KM * 1.6 : RADIUS_KM;
+        batchKm = surge ? BATCH_KM * 1.5 : BATCH_KM;
+        for (Order o : List.copyOf(open)) {
             if (!o.status.equals("READY")) continue;
             if (o.riderId != null) {
                 Rider holder = riders.get(o.riderId);
@@ -260,11 +277,11 @@ final class Core {
             Restaurant s = restaurants.get(o.restaurantId);
             double d = o.status.equals("PICKED_UP") ? km(r.lat, r.lng, o.lat, o.lng)
                     : km(r.lat, r.lng, s.lat, s.lng) + km(s.lat, s.lng, o.lat, o.lng);
-            eta = Math.round(d / KMPH * 3600);
+            eta = Math.round(d * ROAD / KMPH * 3600);
         }
         Order other = o.riderId == null ? null : partner(o.riderId, o);
         if (eta != null && other != null && other.createdAt <= o.createdAt)   // the older order is dropped first
-            eta += Math.round(km(other.lat, other.lng, o.lat, o.lng) / KMPH * 3600);
+            eta += Math.round(km(other.lat, other.lng, o.lat, o.lng) * ROAD / KMPH * 3600);
         m.put("batched_with", other == null ? null : other.id);
         m.put("eta_seconds", eta);
         m.put("rider_location", seen ? Map.of("lat", r.lat, "lng", r.lng) : null);
@@ -289,8 +306,21 @@ final class Core {
         long busy = riders.values().stream().filter(r -> r.load > 0).count();
         var reasons = new TreeMap<String, Integer>();
         orders.values().forEach(o -> { String why = Support.delayReason(this, o); if (!why.equals("NONE")) reasons.merge(why, 1, Integer::sum); });
-        return Map.of("orders", orders.size(), "by_status", byStatus, "riders", riders.size(),
+        return Map.of("surge", surge, "orders", orders.size(), "by_status", byStatus, "riders", riders.size(),
                 "riders_online", online, "riders_busy", busy, "delay_reasons", reasons);
+    }
+
+    /** Anonymous positions for the demo map: no ids, no customer data. */
+    synchronized Map<String, Object> mapData() {
+        var riderDots = new ArrayList<>();
+        for (Rider r : riders.values())
+            if (now() - r.lastPing <= SILENT_MS && riderDots.size() < 500)
+                riderDots.add(List.of(r.lat, r.lng, r.load > 0 ? 1 : 0));
+        var shops = new ArrayList<>();
+        restaurants.values().stream().limit(200).forEach(s -> shops.add(List.of(s.lat, s.lng)));
+        var drops = new ArrayList<>();
+        for (Order o : open) if (drops.size() < 500) drops.add(List.of(o.lat, o.lng));
+        return Map.of("riders", riderDots, "restaurants", shops, "orders", drops);
     }
 
     private final Map<String, long[]> hits = new HashMap<>();

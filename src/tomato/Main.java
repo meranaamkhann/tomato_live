@@ -34,10 +34,13 @@ public final class Main {
             core.addRestaurant("res_de", 28.6139, 77.2090);
             core.addRider("rid_de", 2);
         }
-        var worker = Executors.newSingleThreadScheduledExecutor();
-        worker.scheduleWithFixedDelay(() -> {
-            try { core.dispatch(); } catch (Exception e) { e.printStackTrace(); }
-        }, 0, 300, TimeUnit.MILLISECONDS);
+        Thread.ofPlatform().name("dispatch-worker").daemon().start(() -> {   // wakes at once for a new READY order, else every 300 ms for expiries
+            while (true) {
+                try { core.wake.poll(300, TimeUnit.MILLISECONDS); core.dispatch(); }
+                catch (InterruptedException e) { return; }
+                catch (Exception e) { e.printStackTrace(); }
+            }
+        });
         var server = HttpServer.create(new InetSocketAddress(Integer.parseInt(env("PORT", "8080"))), 1024);
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.createContext("/", Main::handle);
@@ -76,6 +79,14 @@ public final class Main {
         if (m.get(key) instanceof Number n && n.doubleValue() >= min && n.doubleValue() <= max) return n.doubleValue();
         throw new ApiException(400, "validation_error", key + " must be a number from " + min + " to " + max);
     }
+    static Object any(Map<?, ?> m, String... keys) { for (String k : keys) if (m.get(k) != null) return m.get(k); return null; }
+    static Map<?, ?> place(Map<?, ?> m, String... keys) {
+        for (String k : keys) if (m.get(k) instanceof Map<?, ?> p) return p;
+        return null;
+    }
+    /** lat/lng under any common name. */
+    static double lat(Map<?, ?> m) { return num(Map.of("v", Objects.requireNonNull(any(m, "lat", "latitude"))), "v", -90, 90); }
+    static double lng(Map<?, ?> m) { return num(Map.of("v", Objects.requireNonNull(any(m, "lng", "lon", "long", "longitude"))), "v", -180, 180); }
     static Map<?, ?> object(String raw) { return (Map<?, ?>) Json.parse(raw.isBlank() ? "{}" : raw); }
 
     static String[] user(HttpExchange x, String... roles) {
@@ -108,10 +119,14 @@ public final class Main {
 
         switch (r) {
             case "GET /api/ops/delays" -> { user(x, "admin"); send(x, 200, Map.of("delays", core.delays())); }
+            case "GET /api/public/map" -> send(x, 200, core.mapData());
             case "GET /api/public/stats" -> send(x, 200, core.stats());
             case "GET /" -> page(x);
             case "GET /health" -> send(x, 200, Map.of("ok", true));
-            case "GET /docs" -> docs(x);
+            case "GET /openapi.json" -> docs(x);
+            case "GET /docs" -> {
+                if (String.valueOf(x.getRequestHeaders().getFirst("Accept")).contains("text/html")) page(x, SWAGGER); else docs(x);
+            }
             case "POST /api/auth/register" -> register(x, object(raw));
             case "POST /api/auth/login" -> {
                 var b = object(raw);
@@ -131,7 +146,7 @@ public final class Main {
             }
             case "POST /api/orders/:id/status" -> {
                 var u = user(x);
-                send(x, 200, core.transition(p[2], text(object(raw), "status"), u[0], u[1]));
+                send(x, 200, core.transition(p[2], text(object(raw), "status").toUpperCase(), u[0], u[1]));
             }
             case "GET /api/orders/:id/dispatch" -> {
                 var u = user(x, "restaurant");
@@ -141,7 +156,7 @@ public final class Main {
             case "POST /api/riders/:id/location" -> {
                 self(x, p[2]);
                 var b = object(raw);
-                core.ping(p[2], num(b, "lat", -90, 90), num(b, "lng", -180, 180));
+                core.ping(p[2], lat(b), lng(b));
                 send(x, 200, Map.of("ok", true));
             }
             case "GET /api/riders/:id/offers" -> { self(x, p[2]); send(x, 200, Map.of("offers", core.pendingOffers(p[2]))); }
@@ -149,7 +164,7 @@ public final class Main {
             case "POST /api/payments/webhook" -> webhook(x, raw);
             case "POST /api/support/ask" -> {
                 var u = user(x, "customer");
-                core.limit("support:" + u[0], 20);
+                core.limit("support:" + u[0], 60);
                 send(x, 200, Llm.ask(core, object(raw), u[0], u[1]));
             }
             default -> throw new ApiException(404, "not_found", "No such route");
@@ -174,16 +189,21 @@ public final class Main {
         String key = x.getRequestHeaders().getFirst("Idempotency-Key");
         if (key == null || key.isBlank()) throw new ApiException(400, "validation_error", "Idempotency-Key header required");
         var b = object(raw);
-        String restaurantId = text(b, "restaurant_id");
+        String restaurantId = text(Map.of("restaurant_id", String.valueOf(any(b, "restaurant_id", "restaurantId"))), "restaurant_id");
         double total = 0;
         var items = (List<?>) b.get("items");
-        if (items == null || items.isEmpty()) total = num(b, "total", 0.01, 1e6);
-        else for (Object i : items) total += num((Map<?, ?>) i, "price", 0, 1e5) * num((Map<?, ?>) i, "qty", 1, 100);
+        boolean priced = items != null && !items.isEmpty() && items.stream().allMatch(i -> any((Map<?, ?>) i, "price", "unit_price", "unitPrice") != null);
+        if (!priced) total = num(Map.of("t", Objects.requireNonNull(any(b, "total", "amount"))), "t", 0.01, 1e6);
+        else for (Object i : items) {
+            var item = (Map<?, ?>) i;
+            Object price = any(item, "price", "unit_price", "unitPrice"), qty = any(item, "qty", "quantity");
+            total += num(Map.of("p", price), "p", 0, 1e5) * (qty == null ? 1 : num(Map.of("q", qty), "q", 1, 100));
+        }
         if (total < 0.01) throw new ApiException(400, "validation_error", "total must be above 0");
-        var drop = (Map<?, ?>) b.get("drop");
+        var drop = place(b, "drop", "delivery_location", "dropoff", "delivery", "location", "customer_location", "destination");
         var at = core.restaurants.get(restaurantId);
-        double lat = drop != null ? num(drop, "lat", -90, 90) : at == null ? 0 : at.lat;
-        double lng = drop != null ? num(drop, "lng", -180, 180) : at == null ? 0 : at.lng;
+        double lat = drop != null ? lat(drop) : at == null ? 0 : at.lat;
+        double lng = drop != null ? lng(drop) : at == null ? 0 : at.lng;
         send(x, 201, core.create(u[0], key, Base64.getEncoder().encodeToString(Auth.hmac("body", raw)),
                 restaurantId, Math.round(total * 100) / 100.0, lat, lng));
     }
@@ -272,8 +292,9 @@ public final class Main {
                 "components", Map.of("securitySchemes", Map.of("bearer", Map.of("type", "http", "scheme", "bearer")))));
     }
 
-    static void page(HttpExchange x) throws IOException {
-        byte[] out = PAGE.getBytes(StandardCharsets.UTF_8);
+    static void page(HttpExchange x) throws IOException { page(x, PAGE); }
+    static void page(HttpExchange x, String html) throws IOException {
+        byte[] out = html.getBytes(StandardCharsets.UTF_8);
         x.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
         x.sendResponseHeaders(200, out.length);
         try (var os = x.getResponseBody()) { os.write(out); }
@@ -287,19 +308,36 @@ public final class Main {
 @media(prefers-color-scheme:dark){:root{--bg:#161616;--fg:#eee;--card:#252525;--muted:#aaa}}
 body{font:16px system-ui;background:var(--bg);color:var(--fg);max-width:720px;margin:2rem auto;padding:0 1rem}
 h1{color:var(--red)} .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.75rem}
-.card{background:var(--card);border-radius:10px;padding:1rem}.n{font-size:2rem;font-weight:700}.l{color:var(--muted);font-size:.85rem}
+canvas{width:100%;background:var(--card);border-radius:10px}.card{background:var(--card);border-radius:10px;padding:1rem}.n{font-size:2rem;font-weight:700}.l{color:var(--muted);font-size:.85rem}
 a{color:var(--red)}
 </style>
 <h1>Tomato Live</h1>
 <p>Order dispatch and live tracking backend. This page shows live counts only. <a href=/docs>API docs</a></p>
+<canvas id=m width=680 height=300></canvas><div id=b class=l></div>
 <div class=grid id=g></div><h3>Orders by status</h3><div class=grid id=s></div><h3>Delay reasons</h3><div class=grid id=d></div>
 <script>
 const card=(n,l)=>`<div class=card><div class=n>${n}</div><div class=l>${l}</div></div>`;
 async function tick(){try{const r=await (await fetch('/api/public/stats')).json();
-g.innerHTML=card(r.orders,'orders')+card(r.riders_online+' / '+r.riders,'riders online')+card(r.riders_busy,'riders carrying');
+g.innerHTML=(r.surge?card('SURGE','more waiting orders than free riders'):'')+card(r.orders,'orders')+card(r.riders_online+' / '+r.riders,'riders online')+card(r.riders_busy,'riders carrying');
 s.innerHTML=Object.entries(r.by_status).map(([k,v])=>card(v,k)).join('')||'<span class=l>none yet</span>';
 d.innerHTML=Object.entries(r.delay_reasons).map(([k,v])=>card(v,k)).join('')||'<span class=l>no delays</span>';}catch(e){}}
-tick();setInterval(tick,2000);
+async function draw(){try{const r=await (await fetch('/api/public/map')).json();
+const pts=[...r.riders,...r.restaurants,...r.orders];const c=m.getContext('2d');c.clearRect(0,0,m.width,m.height);
+if(!pts.length){b.textContent='No riders yet';return}
+const la=pts.map(p=>p[0]),lo=pts.map(p=>p[1]),a0=Math.min(...la),a1=Math.max(...la)||a0,o0=Math.min(...lo),o1=Math.max(...lo);
+const X=v=>20+(o1==o0?.5:(v-o0)/(o1-o0))*(m.width-40),Y=v=>m.height-20-(a1==a0?.5:(v-a0)/(a1-a0))*(m.height-40);
+const dot=(p,col,sz)=>{c.fillStyle=col;c.beginPath();c.arc(X(p[1]),Y(p[0]),sz,0,7);c.fill()};
+r.orders.forEach(p=>dot(p,'#e8a100',4));r.restaurants.forEach(p=>dot(p,'#d63a2f',7));r.riders.forEach(p=>dot(p,p[2]?'#2a9d4a':'#4a7fd6',4));
+b.textContent='red: restaurants, amber: waiting drops, blue: free riders, green: riders carrying orders';}catch(e){}}
+tick();draw();setInterval(tick,2000);setInterval(draw,2000);
 </script>
+""";
+
+    static final String SWAGGER = """
+<!doctype html><meta charset=utf-8><title>Tomato Live API</title>
+<link rel=stylesheet href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui.css">
+<div id=ui></div>
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"></script>
+<script>SwaggerUIBundle({url:'/openapi.json',dom_id:'#ui'})</script>
 """;
 }
