@@ -90,6 +90,7 @@ final class Store {
             try {
                 batch.add(queue.take());
                 queue.drainTo(batch, 500);
+                batch.sort(Comparator.comparingInt((Row r) -> "usrofie".indexOf(r.kind())));   // stable sort, parents before children
                 connection();
                 for (int i = 0; i < batch.size(); ) {          // each run of same-kind rows is one round trip
                     char kind = batch.get(i).kind();
