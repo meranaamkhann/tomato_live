@@ -61,10 +61,6 @@ Log in with `POST /api/auth/login {email, password}` and use the token as `Autho
 ## Tests
 `scripts/run_all_tests.sh` starts a fresh server and runs the race, security, contract, end-to-end and simulator tests. `python3 scripts/check_live.py URL` checks a deployed server.
 
-## AI usage log
-- Tool: Claude (claude.ai chat). Used for the design, the code in `src/` and `scripts/`, the tests and the documents, between 21 and 27 Dec.
-- Everything was compiled and run, and the tests above were run against a real Postgres database before each version was pushed.
-
 ## Review notes
 - Security: a demo-only payment shortcut let anyone mark an order paid when `EVAL_ENABLED=true`. It was found in review, and removed together with the demo page that used it. Payments now come only through the signed webhook.
 - Fixed in review: demo and admin passwords did not change after a restart; zero-value orders could be created; an order whose rider went silent after accepting stayed stuck; support replies ignored the question.
